@@ -135,24 +135,37 @@ here.
 The key pair is made on the **owner's laptop**, never on the server, so the offline copy never
 has to leave the server (ADR-0105 §5):
 
+**Never write the seed inside a repository** (a `git add -A` would commit the private key, and
+a push would publish it: a new key pair and a new app release, ADR-0004), nor in a folder that
+Time Machine backs up or that iCloud, Dropbox or the like syncs: `rm` removes the file, not the
+copies already in a backup or the cloud. A fresh `mktemp -d` folder is under `$TMPDIR`
+(`/var/folders/…`), which is outside every repo, not backed up by Time Machine and not synced.
+From the repository root (only the build happens there; the seed goes to the temporary folder):
+
 ```sh
-stb-signer keygen licence-key     # a macOS build of this repo: cargo run --bin stb-signer -- keygen licence-key
+KEYDIR=$(mktemp -d)
+cargo run --release --bin stb-signer -- keygen "$KEYDIR/licence-key"
 ```
 
-It writes the seed to `licence-key` (mode 0600, never over an existing file) and prints the
-**public key** on one line. The public key is not secret: it goes into `STB_LICENCE_PUBLIC_KEY`
-(step 4) and into the app as `kid` 1. The seed is the secret:
+It writes the seed to `$KEYDIR/licence-key` (mode 0600, never over an existing file) and
+prints the **public key** on one line. The public key is not secret: it goes into
+`STB_LICENCE_PUBLIC_KEY` (step 4) and into the app as `kid` 1. The seed is the secret:
 
-1. Store the seed's text in the password manager (the encrypted offline copy of ADR-0004).
-2. Copy it to the server, from the laptop, through the multiplexed SSH connection (`HOST` as
-   in `.claude/local.md`):
+1. Store the seed's text in the password manager (the encrypted offline copy of ADR-0004), for
+   example `pbcopy < "$KEYDIR/licence-key"`, paste it, then copy something else so the
+   clipboard no longer holds it.
+2. Copy it to the server, from the same terminal, through the multiplexed SSH connection
+   (`HOST` as in `.claude/local.md`). This needs **sudo without a password** on the server (the
+   deploy user has it): with a password prompt, sudo has no terminal to ask on, fails, and
+   nothing is written. The seed travels on SSH's standard input, so it is never in a command
+   line, the shell history or sudo's log.
 
    ```sh
-   ssh HOST 'sudo sh -c "umask 077 && cat > /etc/stb-signer/licence-key && chown stb-signer:root /etc/stb-signer/licence-key && chmod 0400 /etc/stb-signer/licence-key"' < licence-key
+   ssh HOST 'sudo sh -c "umask 077 && cat > /etc/stb-signer/licence-key && chown stb-signer:root /etc/stb-signer/licence-key && chmod 0400 /etc/stb-signer/licence-key"' < "$KEYDIR/licence-key"
    ssh HOST 'sudo ls -l /etc/stb-signer'    # expect: -r-------- 1 stb-signer root ... licence-key
    ```
 
-3. Delete the laptop copy (`rm licence-key`, and empty the Trash if it went there).
+3. Delete the laptop copy: `rm -r "$KEYDIR"`.
 
 The signer refuses a seed file whose mode is not 0400 or 0600. Backups of the database never
 hold the key. A VPS snapshot of the whole disk does: if snapshots are switched on, they hold
@@ -166,14 +179,14 @@ sudo systemd-analyze verify /etc/systemd/system/stb-signer.service
 sudo systemctl daemon-reload
 sudo systemctl enable --now stb-signer
 systemctl status stb-signer
-journalctl -u stb-signer -n 5
+sudo journalctl -u stb-signer -n 5
 ```
 
 At start the signer logs one line, `stb-signer: kid 1 public key <KEY>; listening on
 /run/stb-signer/stb-signer.sock`. **Compare `<KEY>` with `STB_LICENCE_PUBLIC_KEY`:**
 
 ```sh
-journalctl -u stb-signer -n 20 | grep 'public key'
+sudo journalctl -u stb-signer -n 20 | grep 'public key'
 sudo grep STB_LICENCE_PUBLIC_KEY /etc/stb-web/env
 ```
 
@@ -312,19 +325,27 @@ typing:
 ```sh
 stb() { sudo -u stb sh -c 'set -a && . /etc/stb-web/env && set +a && exec /opt/stb-web/stb-web "$@"' stb-web "$@"; }
 
-stb licence-create --edition standard --store "TB Maju Jaya" --buyer "Budi" --whatsapp 0812xxxxxxxx
+stb licence-create --edition standard --store "TB Maju Jaya"
                           # prints only the new key; update-until is 12 months ahead unless
-                          # --update-until YYYY-MM-DD is given
+                          # --update-until YYYY-MM-DD is given (a date before today only warns)
 stb licence-show STB-XXXXX-XXXXX-XXXXX-XXXXX
 stb licence-change STB-XXXXX-XXXXX-XXXXX-XXXXX --edition pro --update-until 2028-12-31
 stb licence-block STB-XXXXX-XXXXX-XXXXX-XXXXX         # a refund
 stb licence-sign-request XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XX /var/lib/stb-web/tb-maju.lic
+stb licence-open /var/lib/stb-web/tb-maju.lic        # checks a licence or notice text, prints it
 ```
+
+`--buyer <name>` and `--whatsapp <number>` are optional. Whatever is typed on the command line
+lands in sudo's log (the journal) and the shell history, so the buyer's name and number given
+there are kept in both; the example leaves them off. Keep them elsewhere, or accept that copy.
 
 - `licence-show` prints the key's store, buyer, edition, update-until, block, every activation
   (`act`, how, counted, times, parts) and the counted moves of the last 365 days. Times are UTC.
 - `licence-change` sets `changed_at`; the store gets the new licence at its next daily check or
   with *Perbarui lisensi*.
+- `licence-open <file>` opens a licence or notice text with `STB_LICENCE_PUBLIC_KEY`, as the app
+  does, and prints its fields (store, edition, update-until, `act`, parts; or the notice's kind
+  and `act`), or why it does not open.
 - `licence-sign-request` reads a store's request code (*Kode permintaan*), records the
   activation (as the online activation would: the same PC counts nothing; a move counts and is
   refused beyond 3 in 365 days), signs the licence through the signer and writes it to the
@@ -383,30 +404,71 @@ them by hand once the update is confirmed.
 This release adds the signer, two required variables and migration 2 (the `licence_key` and
 `activation` tables), so its first update follows this order instead of the block above:
 
-1. Make the key on the laptop, store the seed in the password manager and note the public key
-   (step 5a; deleting the laptop copy waits until the seed is on the server).
-2. Build (step 1) and take the pre-update backup (above).
-3. Create the `stb-signer` user and `/etc/stb-signer` (step 2); install both binaries (step 3).
-4. **Add `STB_SIGNER_SOCKET` and `STB_LICENCE_PUBLIC_KEY` to `/etc/stb-web/env`** (step 4). Without
-   them the new `stb-web` does not start.
-5. Copy the seed (step 5a), install and start the signer, compare its public key (step 5b).
-6. Install the new `stb-web.service` (step 5c), `daemon-reload`, restart `stb-web`, check
-   `/healthz`.
-7. Test with a throw-away key: `licence-create --edition standard --store "Uji"`, activate it
-   with `curl` against `https://sistemtokobangunan.com/api/lisensi/aktivasi`, check that the
-   answer opens with the public key, then `licence-block` the test key.
+1. On the laptop: make the key, store the seed in the password manager and note the public key
+   (step 5a, up to its item 1; keep `$KEYDIR` until item 6 below).
+2. Build (step 1) and take the pre-update backup (the first line of the block above).
+3. Keep what a rollback needs:
+
+   ```sh
+   sudo cp /opt/stb-web/stb-web /opt/stb-web/stb-web.old
+   sudo cp /etc/systemd/system/stb-web.service /etc/stb-web/stb-web.service.old
+   ```
+
+4. **Add `STB_SIGNER_SOCKET` and `STB_LICENCE_PUBLIC_KEY` to `/etc/stb-web/env`** (step 4),
+   before any new binary is in place: the running old binary ignores them, and the new one
+   does not start without them, so from here a restart of either one works.
+5. Create the `stb-signer` user and `/etc/stb-signer` (step 2); install both binaries and the
+   static files (step 3).
+6. Copy the seed to the server and delete the laptop copy (step 5a, items 2 and 3); install and
+   start the signer and compare its public key (step 5b).
+7. Install the new `stb-web.service` (step 5c), `sudo systemctl daemon-reload`, `sudo systemctl
+   restart stb-web`, check `/healthz`.
+8. Test with a throw-away key. On the server, `stb licence-create --edition standard --store
+   "Uji"` prints the key. On the laptop (any two well-formed parts do; `act` comes from the
+   first answer):
+
+   ```sh
+   KEY=STB-XXXXX-XXXXX-XXXXX-XXXXX                  # the key just printed
+   curl -s https://sistemtokobangunan.com/api/lisensi/aktivasi \
+     -d "{\"key\":\"$KEY\",\"fp\":[\"AAAAAAAA\",\"BBBBBBBB\"],\"app_version\":\"1.0.0\"}" \
+     > /tmp/uji-answer.json
+   cat /tmp/uji-answer.json                         # expect: {"result":"licence","licence":"STB1-…"}
+   python3 -c 'import json, sys; print(json.load(sys.stdin)["licence"])' < /tmp/uji-answer.json > /tmp/uji.lic
+   STB_LICENCE_PUBLIC_KEY=<the public key> cargo run --quiet -- licence-open /tmp/uji.lic   # in the repo root
+                                                    # expect: kind licence, store Uji, edition standard,
+                                                    # parts AAAAAAAA BBBBBBBB, and its act
+   ```
+
+   (`jq -r .licence` does the same as the `python3` line.) Then block the test key on the server
+   (`stb licence-block STB-…`) and check that its PC is told:
+
+   ```sh
+   ACT=1                                            # the act licence-open printed
+   curl -s https://sistemtokobangunan.com/api/lisensi/status \
+     -d "{\"key\":\"$KEY\",\"act\":$ACT,\"fp\":[\"AAAAAAAA\",\"BBBBBBBB\"],\"app_version\":\"1.0.0\"}" \
+     > /tmp/uji-status.json
+   cat /tmp/uji-status.json                         # expect: {"result":"blocked","notice":"STB1-…"}
+   python3 -c 'import json, sys; print(json.load(sys.stdin)["notice"])' < /tmp/uji-status.json > /tmp/uji-notice.txt
+   STB_LICENCE_PUBLIC_KEY=<the public key> cargo run --quiet -- licence-open /tmp/uji-notice.txt
+                                                    # expect: kind notice blocked, the same act
+   rm /tmp/uji-answer.json /tmp/uji.lic /tmp/uji-status.json /tmp/uji-notice.txt
+   ```
+
+   The same `licence-open` works on the server: `stb licence-open <file>`.
 
 ### Rolling back the licence release
 
-The older `stb-web` refuses a database whose schema is newer than it knows (version 2), so
-putting the old binary back alone does not work. Not tried yet; to keep every sign-up and key:
+It uses the two files kept in step 3 of the first deploy. The older `stb-web` refuses a
+database whose schema is newer than it knows (version 2), so putting the old binary back alone
+does not work; and the new unit would start the signer again (`Wants=`), so the old unit goes
+back too. Not tried yet; to keep every sign-up and key:
 
 ```sh
 sudo systemctl stop stb-web stb-signer
 sudo systemctl disable stb-signer
 sudo -u stb sqlite3 /var/lib/stb-web/stb.db 'PRAGMA user_version = 1;'   # the licence tables stay, unused
 sudo mv /opt/stb-web/stb-web.old /opt/stb-web/stb-web
-sudo install -o root -g root -m 0644 <the previous stb-web.service> /etc/systemd/system/stb-web.service
+sudo install -o root -g root -m 0644 /etc/stb-web/stb-web.service.old /etc/systemd/system/stb-web.service
 sudo systemctl daemon-reload
 sudo systemctl start stb-web
 curl -s http://127.0.0.1:8080/healthz         # expect: ok

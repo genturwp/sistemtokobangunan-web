@@ -8,23 +8,33 @@ and ADR-0105 in the SistemTokoBangunan wiki. Deployment: `deploy/README.md`.
 
 ## Run
 
+The licence API signs through a running signer. For a local run, first start one with a
+throw-away key, never the production seed, and keep its files **outside the repository**, so a
+`git add -A` can never pick up a seed (`.gitignore` also lists `licence-key`, `dev-licence-key`
+and `*.log` as a second guard):
+
+```sh
+DEVKEYS=$(mktemp -d)        # under $TMPDIR: outside every repo, not backed up or synced
+echo "$DEVKEYS"             # the other terminal sets DEVKEYS to this
+cargo run --bin stb-signer -- keygen "$DEVKEYS/dev-licence-key"        # prints the public key
+cargo run --bin stb-signer -- serve --key "$DEVKEYS/dev-licence-key" \
+  --socket "$DEVKEYS/stb-signer.sock" --log "$DEVKEYS/signatures.log"
+```
+
+Then, in another terminal:
+
 ```sh
 STB_DATABASE_PATH=./dev.db \
 STB_BASE_URL=http://127.0.0.1:8080 \
 STB_WHATSAPP_NUMBER=6281234567890 \
 STB_CONTACT_EMAIL=halo@example.com \
-STB_SIGNER_SOCKET=/tmp/stb-signer.sock \
+STB_SIGNER_SOCKET="$DEVKEYS/stb-signer.sock" \
 STB_LICENCE_PUBLIC_KEY=<the public key printed by keygen> \
 cargo run -- serve
 ```
 
-The licence API signs through a running signer; for a local run start one with a throw-away
-key (never the production seed):
-
-```sh
-cargo run --bin stb-signer -- keygen dev-licence-key        # prints the public key
-cargo run --bin stb-signer -- serve --key dev-licence-key --socket /tmp/stb-signer.sock --log dev-signatures.log
-```
+Delete the folder when done (`rm -r "$DEVKEYS"`). On macOS a socket path must stay under about
+100 bytes; if `$TMPDIR` makes it longer, use `mktemp -d /tmp/stb.XXXXXX`.
 
 Then open <http://127.0.0.1:8080/healthz>, which answers `ok`.
 
@@ -61,8 +71,8 @@ server runs.
 
 The licence server commands (ADR-0105 §6) need `STB_DATABASE_PATH` (an existing database);
 `licence-sign-request` also needs `STB_SIGNER_SOCKET` and `STB_LICENCE_PUBLIC_KEY` and a running
-signer. Wrong arguments print the usage with exit 2; a refusal prints `error: …` on stderr with
-exit 1.
+signer; `licence-open` needs only `STB_LICENCE_PUBLIC_KEY`. Wrong arguments print the usage
+with exit 2; a refusal prints `error: …` on stderr with exit 1.
 
 ```sh
 stb-web licence-create --edition <lite|standard|pro> --store <name> [--buyer <name>] [--whatsapp <no>] [--update-until YYYY-MM-DD]
@@ -70,6 +80,7 @@ stb-web licence-show <key>
 stb-web licence-change <key> [--edition <lite|standard|pro>] [--update-until YYYY-MM-DD]
 stb-web licence-block <key>
 stb-web licence-sign-request <code> <out.lic> [--force]
+stb-web licence-open <file>
 ```
 
 - `licence-create` makes a random key and prints only the key on stdout; update-until defaults
@@ -82,11 +93,15 @@ stb-web licence-sign-request <code> <out.lic> [--force]
 - `licence-sign-request` records the activation of a request code (`request_code`; with
   `--force`, a move beyond the limit is recorded as `support`), signs the licence through the
   signer and writes it to `<out.lic>`, which must not exist yet.
+- `licence-open` needs only `STB_LICENCE_PUBLIC_KEY`: it opens a licence or notice text from a
+  file with the crate's `open`, as the app does, and prints its fields or why it does not open.
+- A `--update-until` before today (Jakarta) prints a warning on stderr; the command proceeds.
 
 ## The signer
 
 ```sh
-stb-signer keygen <seed-file>        # on the owner's laptop: writes the seed (0600), prints the public key
+stb-signer keygen <seed-file>        # on the owner's laptop, into a mktemp -d folder outside
+                                     # every repo: writes the seed (0600), prints the public key
 stb-signer serve --key <file> --socket <path> --log <file> [--kid <n>]
 ```
 

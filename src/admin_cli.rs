@@ -1,19 +1,20 @@
 //! The owner's command-line tools: `stb-web waitlist-export <file.csv>` and
 //! `stb-web backup <dest.db>` (website plan 1, Task 5; RFC-0001), and the licence server
-//! commands `licence-create`, `licence-show`, `licence-change`, `licence-block` and
-//! `licence-sign-request` (ADR-0105 §6; RFC-0006 *The website*; plan 27 Task 7).
+//! commands `licence-create`, `licence-show`, `licence-change`, `licence-block`,
+//! `licence-sign-request` (ADR-0105 §6; RFC-0006 *The website*; plan 27 Task 7) and
+//! `licence-open`, which checks a licence or notice text with the public key (ruling Z25).
 //!
 //! Nothing here prints or logs lead data: callers report only counts and file paths. The
 //! licence commands show a key's store and buyer to the operator who asked for that key, never
 //! its WhatsApp number, and never log anything about it.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, TransactionBehavior};
-use stb_licence::{LicenceEdition, LicenceError, LicenceKey, RequestCode};
+use stb_licence::{LicenceEdition, LicenceError, LicenceKey, Opened, PublicKeyEntry, RequestCode};
 use time::format_description::BorrowedFormatItem;
 use time::format_description::well_known::Rfc3339;
 use time::macros::{format_description, offset};
@@ -24,7 +25,7 @@ use crate::licence::issue::{self, IssueError};
 use crate::licence::rules::{self, Decision, MOVES_PER_YEAR};
 use crate::licence::{ActivationRow, How, KeyRow, NewKey, repo};
 use crate::phone;
-use crate::signer::Signer;
+use crate::signer::{DEFAULT_KID, Signer};
 
 /// Why an owner command failed.
 #[derive(Debug, thiserror::Error)]
@@ -79,6 +80,23 @@ pub enum AdminError {
         act: i64,
         #[source]
         source: IssueError,
+    },
+    #[error(
+        "activation {act} is recorded and its licence signed, but {path} could not be written: \
+         {source}. Run the same command again (with a new file name if needed): it signs the \
+         same activation and counts nothing more"
+    )]
+    NotWritten {
+        act: i64,
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{path} does not open with STB_LICENCE_PUBLIC_KEY: {source}")]
+    NotOpened {
+        path: PathBuf,
+        #[source]
+        source: LicenceError,
     },
 }
 
@@ -251,6 +269,8 @@ pub enum LicenceCommand {
         out: PathBuf,
         force: bool,
     },
+    /// `licence-open <file>`.
+    Open(PathBuf),
 }
 
 impl LicenceCommand {
@@ -295,6 +315,7 @@ impl LicenceCommand {
                 })
             }
             ["licence-block", key] => Ok(LicenceCommand::Block(licence_key(key)?)),
+            ["licence-open", file] => Ok(LicenceCommand::Open(PathBuf::from(file))),
             ["licence-sign-request", code, out, rest @ ..] => {
                 let force = match rest {
                     [] => false,
@@ -372,6 +393,20 @@ pub fn default_update_until(now: OffsetDateTime) -> Date {
     Date::from_calendar_date(year, today.month(), today.day())
         .or_else(|_| Date::from_calendar_date(year, Month::February, 28))
         .unwrap_or(today)
+}
+
+/// The warning for an update-until before today in Jakarta (a typo in the year, most likely);
+/// the command still proceeds (ruling Z25). `None` for today or later.
+pub fn past_update_until_warning(update_until: Date, now: OffsetDateTime) -> Option<String> {
+    let today = now.to_offset(offset!(+7)).date();
+    (update_until < today).then(|| {
+        format!(
+            "warning: update-until {} is before today ({}); the licence runs no release made \
+             after it",
+            shown_day(update_until),
+            shown_day(today)
+        )
+    })
 }
 
 /// `licence-create`: stores `key` with `options` at `now` and returns the row. The store name
@@ -657,19 +692,84 @@ fn sign_request_into(
                 source,
             }
         })?;
-    let io_error = |source| AdminError::Io {
+    // Committed and signed: a failure from here on must say so (ruling Z25).
+    let not_written = |source| AdminError::NotWritten {
+        act: activation.act,
         path: out.to_path_buf(),
         source,
     };
     file.write_all(format!("{text}\n").as_bytes())
-        .map_err(io_error)?;
-    file.sync_all().map_err(io_error)?;
+        .map_err(not_written)?;
+    file.sync_all().map_err(not_written)?;
     Ok(SignedRequest {
         key: row.key,
         act: activation.act,
         decision,
         how: activation.how,
     })
+}
+
+/// The largest file `licence-open` reads; a licence text is under 2 KiB.
+const MAX_SEALED: u64 = 64 * 1024;
+
+/// `licence-open`: reads the licence or notice text in `file`, opens it with the crate's
+/// [`stb_licence::open`] and `public_key` as `kid` 1 (the app's own check), and gives its fields
+/// as text. A file over 64 KiB is refused as damaged.
+pub fn licence_open(file: &Path, public_key: &[u8; 32]) -> Result<String, AdminError> {
+    let io_error = |source| AdminError::Io {
+        path: file.to_path_buf(),
+        source,
+    };
+    let mut text = String::new();
+    std::fs::File::open(file)
+        .map_err(io_error)?
+        .take(MAX_SEALED + 1)
+        .read_to_string(&mut text)
+        .map_err(io_error)?;
+    let not_opened = |source| AdminError::NotOpened {
+        path: file.to_path_buf(),
+        source,
+    };
+    if text.len() as u64 > MAX_SEALED {
+        return Err(not_opened(LicenceError::Damaged));
+    }
+    let keys = [PublicKeyEntry {
+        kid: DEFAULT_KID,
+        key: *public_key,
+    }];
+    let opened = stb_licence::open(&text, &keys).map_err(not_opened)?;
+    let mut shown = String::new();
+    let mut line = |label: &str, value: &str| shown.push_str(&format!("{label:<14}{value}\n"));
+    match opened {
+        Opened::Licence(licence) => {
+            let part = |part: &str| if part.is_empty() { "-" } else { part }.to_owned();
+            line("kind", "licence");
+            line("key", &licence.key);
+            line("store", &licence.store);
+            line("edition", licence.edition.code());
+            line("flags", &licence.flags.join(" "));
+            line("max users", &licence.max_users.to_string());
+            line("devices", &licence.devices.to_string());
+            line("issued", &shown_time(Some(licence.issued)));
+            line("update until", &shown_day(licence.update_until));
+            line("act", &licence.act.to_string());
+            line(
+                "parts",
+                &format!("{} {}", part(&licence.fp[0]), part(&licence.fp[1])),
+            );
+        }
+        Opened::Notice(notice) => {
+            let kind = match notice.kind {
+                stb_licence::NoticeKind::Moved => "notice moved",
+                stb_licence::NoticeKind::Blocked => "notice blocked",
+            };
+            line("kind", kind);
+            line("key", &notice.key);
+            line("act", &notice.act.to_string());
+            line("at", &shown_time(Some(notice.at)));
+        }
+    }
+    Ok(shown)
 }
 
 #[cfg(test)]

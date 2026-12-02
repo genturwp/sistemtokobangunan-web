@@ -25,7 +25,8 @@ const USAGE: &str = "usage: stb-web serve
        stb-web licence-show <key>
        stb-web licence-change <key> [--edition <lite|standard|pro>] [--update-until YYYY-MM-DD]
        stb-web licence-block <key>
-       stb-web licence-sign-request <code> <out.lic> [--force]";
+       stb-web licence-sign-request <code> <out.lic> [--force]
+       stb-web licence-open <file>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -132,6 +133,25 @@ fn licence(args: &[&str]) -> ExitCode {
 
 fn run_licence(command: LicenceCommand) -> Result<(), String> {
     let now = OffsetDateTime::now_utc();
+    // `licence-open` needs only the public key: no database, no signer.
+    if let LicenceCommand::Open(file) = &command {
+        let public_key = config::licence_public_key_from_env()
+            .map_err(|error| format!("cannot read configuration: {error}"))?;
+        let text = admin_cli::licence_open(file, &public_key).map_err(|e| e.to_string())?;
+        print!("{text}");
+        return Ok(());
+    }
+    // A past update-until is most likely a typo: warn, and go on (ruling Z25).
+    let update_until = match &command {
+        LicenceCommand::Create(options) => options.update_until,
+        LicenceCommand::Change { update_until, .. } => *update_until,
+        _ => None,
+    };
+    if let Some(warning) =
+        update_until.and_then(|date| admin_cli::past_update_until_warning(date, now))
+    {
+        eprintln!("{warning}");
+    }
     // The signer's settings are read before anything is opened or written.
     let signer = match &command {
         LicenceCommand::SignRequest { .. } => Some(
@@ -206,6 +226,8 @@ fn run_licence(command: LicenceCommand) -> Result<(), String> {
                 }
             );
         }
+        // Answered above, before the database is opened.
+        LicenceCommand::Open(_) => {}
     }
     Ok(())
 }

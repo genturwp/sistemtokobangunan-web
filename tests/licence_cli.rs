@@ -965,3 +965,202 @@ fn licence_sign_request_needs_the_signer_settings() {
     );
     assert!(!out.exists());
 }
+
+// ---- licence-open (fix round 1) -------------------------------------------------------------
+
+#[test]
+fn open_prints_the_fields_of_a_licence() {
+    let store = store();
+    let dir = short_dir();
+    let out = dir.path().join("toko.lic");
+    let fp = [pc("kasir")[0].clone(), String::new()];
+    let signed = store
+        .sign_request(&TestSigner { seed: SEED }, &fp, &out, false, T0)
+        .unwrap();
+
+    let text = admin_cli::licence_open(&out, &public_key(&SEED)).unwrap();
+
+    for expected in [
+        "kind          licence".to_owned(),
+        format!("key           {}", store.key.as_str()),
+        "store         TB Maju Jaya".to_owned(),
+        "edition       standard".to_owned(),
+        "flags         price_levels credit_rules quote_order delivery purchasing".to_owned(),
+        "max users     5".to_owned(),
+        "devices       1".to_owned(),
+        "issued        2027-01-04T02:00:00Z".to_owned(),
+        "update until  2027-12-05".to_owned(),
+        format!("act           {}", signed.act),
+        format!("parts         {} -", fp[0]),
+    ] {
+        assert!(text.contains(&expected), "missing {expected:?} in:\n{text}");
+    }
+}
+
+#[test]
+fn open_prints_a_notice() {
+    let store = store();
+    let row = repo::find_key(&store.db.lock_blocking(), &store.key)
+        .unwrap()
+        .unwrap();
+    let notice = stb_web::licence::issue::signed_notice(
+        &TestSigner { seed: SEED },
+        &public_key(&SEED),
+        stb_licence::NoticeKind::Moved,
+        &row,
+        7,
+        T0,
+    )
+    .unwrap();
+    let dir = short_dir();
+    let file = dir.path().join("notice.txt");
+    std::fs::write(&file, format!("  {notice}\n")).unwrap();
+
+    let text = admin_cli::licence_open(&file, &public_key(&SEED)).unwrap();
+
+    assert_eq!(
+        text,
+        format!(
+            "kind          notice moved\nkey           {}\nact           7\nat            \
+             2027-01-04T02:00:00Z\n",
+            store.key.as_str()
+        )
+    );
+}
+
+#[test]
+fn open_refuses_another_key_a_damaged_text_and_a_missing_file() {
+    let store = store();
+    let dir = short_dir();
+    let out = dir.path().join("toko.lic");
+    store
+        .sign_request(&TestSigner { seed: SEED }, &pc("kasir"), &out, false, T0)
+        .unwrap();
+
+    let other = admin_cli::licence_open(&out, &public_key(&[1; 32]));
+    assert!(
+        matches!(
+            &other,
+            Err(AdminError::NotOpened {
+                source: LicenceError::BadSignature,
+                ..
+            })
+        ),
+        "{other:?}"
+    );
+
+    let damaged = dir.path().join("rusak.lic");
+    std::fs::write(&damaged, "STB1-NOT-A-LICENCE").unwrap();
+    let result = admin_cli::licence_open(&damaged, &public_key(&SEED));
+    assert!(
+        matches!(
+            &result,
+            Err(AdminError::NotOpened {
+                source: LicenceError::Damaged,
+                ..
+            })
+        ),
+        "{result:?}"
+    );
+
+    let huge = dir.path().join("besar.lic");
+    std::fs::write(&huge, "A".repeat(70 * 1024)).unwrap();
+    let result = admin_cli::licence_open(&huge, &public_key(&SEED));
+    assert!(
+        matches!(&result, Err(AdminError::NotOpened { .. })),
+        "{result:?}"
+    );
+
+    let missing = admin_cli::licence_open(&dir.path().join("tidak-ada.lic"), &public_key(&SEED));
+    assert!(
+        matches!(&missing, Err(AdminError::Io { .. })),
+        "{missing:?}"
+    );
+}
+
+#[test]
+fn licence_open_through_the_binary() {
+    let store = store();
+    let dir = short_dir();
+    let out = dir.path().join("toko.lic");
+    store
+        .sign_request(&TestSigner { seed: SEED }, &pc("kasir"), &out, false, T0)
+        .unwrap();
+    let public = PathBuf::from(base32::encode(&public_key(&SEED)));
+
+    let output = run(
+        &[("STB_LICENCE_PUBLIC_KEY", &public)],
+        &["licence-open", out.to_str().unwrap()],
+    );
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        text(&output.stdout).contains("store         TB Maju Jaya"),
+        "{output:?}"
+    );
+
+    let missing = run(&[], &["licence-open", out.to_str().unwrap()]);
+    assert_eq!(missing.status.code(), Some(1), "{missing:?}");
+    assert!(
+        text(&missing.stderr).contains("STB_LICENCE_PUBLIC_KEY"),
+        "{missing:?}"
+    );
+}
+
+// ---- warnings and messages (fix round 1) ----------------------------------------------------
+
+#[test]
+fn a_past_update_until_warns() {
+    // T0 is 2027-01-04 in Jakarta.
+    let warning = admin_cli::past_update_until_warning(date!(2027 - 01 - 03), T0).unwrap();
+    assert!(warning.contains("2027-01-03"), "{warning}");
+    assert_eq!(
+        admin_cli::past_update_until_warning(date!(2027 - 01 - 04), T0),
+        None
+    );
+    assert_eq!(
+        admin_cli::past_update_until_warning(date!(2028 - 01 - 04), T0),
+        None
+    );
+}
+
+#[test]
+fn licence_create_with_a_past_update_until_warns_and_proceeds() {
+    let dir = short_dir();
+    let database = dir.path().join("stb.db");
+    drop(Db::open(&database).unwrap());
+
+    let output = run(
+        &[("STB_DATABASE_PATH", &database)],
+        &[
+            "licence-create",
+            "--edition",
+            "lite",
+            "--store",
+            "Uji",
+            "--update-until",
+            "2020-01-01",
+        ],
+    );
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(text(&output.stderr).contains("warning"), "{output:?}");
+    LicenceKey::parse(text(&output.stdout).trim_end()).unwrap();
+}
+
+#[test]
+fn a_write_failure_after_the_commit_says_the_activation_is_recorded() {
+    let error = AdminError::NotWritten {
+        act: 12,
+        path: PathBuf::from("/x/toko.lic"),
+        source: std::io::Error::other("disk full"),
+    };
+    let message = error.to_string();
+    for expected in [
+        "activation 12 is recorded",
+        "/x/toko.lic",
+        "disk full",
+        "counts nothing",
+    ] {
+        assert!(message.contains(expected), "{expected:?} in {message}");
+    }
+}

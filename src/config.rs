@@ -110,11 +110,23 @@ pub fn signer_from_vars(
     get: impl Fn(&str) -> Option<String>,
 ) -> Result<(PathBuf, [u8; 32]), ConfigError> {
     let signer_socket = PathBuf::from(required(&get, "STB_SIGNER_SOCKET")?);
-    let licence_public_key = base32::decode(&required(&get, "STB_LICENCE_PUBLIC_KEY")?)
+    Ok((signer_socket, licence_public_key_from_vars(&get)?))
+}
+
+/// Reads `STB_LICENCE_PUBLIC_KEY` through `get`: Crockford base32 of exactly 32 bytes. Used by
+/// `licence-open`, which needs nothing else.
+pub fn licence_public_key_from_vars(
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<[u8; 32], ConfigError> {
+    base32::decode(&required(&get, "STB_LICENCE_PUBLIC_KEY")?)
         .ok()
         .and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok())
-        .ok_or(ConfigError::Invalid("STB_LICENCE_PUBLIC_KEY"))?;
-    Ok((signer_socket, licence_public_key))
+        .ok_or(ConfigError::Invalid("STB_LICENCE_PUBLIC_KEY"))
+}
+
+/// Reads `STB_LICENCE_PUBLIC_KEY` from the process environment.
+pub fn licence_public_key_from_env() -> Result<[u8; 32], ConfigError> {
+    licence_public_key_from_vars(|name| std::env::var(name).ok())
 }
 
 /// Reads the signer's settings from the process environment (see [`signer_from_vars`]).
