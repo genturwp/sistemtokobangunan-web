@@ -29,8 +29,9 @@ Do not deploy publicly until the owner has:
 
 ## Server prerequisites
 
-- x86-64 Linux with systemd, cron and the `tzdata` package (for `Asia/Jakarta`); `sqlite3` is
-  useful for checks.
+- x86-64 Linux with systemd, cron, the `tzdata` package (for `Asia/Jakarta`) and the `sqlite3`
+  command-line tool (package `sqlite3`), which restoring a backup needs (see *Restoring from a
+  backup*).
 - [Caddy](https://caddyserver.com/docs/install) installed as a systemd service from its
   official packages.
 - DNS `A` (and `AAAA` if the server has IPv6) records for `sistemtokobangunan.com` and
@@ -336,6 +337,15 @@ since the licence release also every **licence key** (a key is a bearer secret: 
 can activate it and move it off the store's PC) with its buyer's name and WhatsApp number: keep
 the off-site copy private, as private as the password manager.
 
+Copy **the signer's log** off-site in the same pull. It is in no backup, and when the server
+is lost it is the only record of the highest `act` given, which a restore needs (*Licence
+state, before starting again*). It holds keys and `act`s, no buyer data; it is readable only by
+root:
+
+```sh
+ssh HOST 'sudo cat /var/lib/stb-signer/signatures.log' > signatures-$(date +%Y%m%d).log
+```
+
 ## 8. Live check
 
 1. Open `https://sistemtokobangunan.com/` on a phone and sign up with a test name.
@@ -584,24 +594,72 @@ step 7 gives it):
      SELECT seq FROM sqlite_sequence WHERE name = 'activation';"
    ```
 
-   It prints the new counter: at least the highest `act` in either file. If there is no
-   readable set-aside file (the server was lost), use the highest `act` in the signer's log
-   (`/var/lib/stb-signer/signatures.log`, the number after the edition or the notice's kind)
-   plus a margin: `UPDATE sqlite_sequence SET seq = <n> WHERE name = 'activation';`.
-2. **Re-apply blocks, keys and changes** the set-aside file has and the restored one lacks.
-   List both files' keys and activations
-   (`sudo -u stb sqlite3 <file> 'SELECT id, key, edition, update_until, blocked_at FROM licence_key ORDER BY id;'`
-   and `'SELECT act, key_id, part_a, part_b, activated_at, revoked_at, signed_at, how, counted FROM activation ORDER BY act;'`),
-   then `licence-block` each key blocked since, `licence-change` each changed one, and
-   `licence-create` each missing key (it makes a new key text: send the buyer the new key).
-3. **Re-apply moves.** No command records a move, so copy the missing `activation` rows (each
-   with its own `act`) and the `revoked_at` of the rows they replaced from the set-aside file
-   with `sqlite3`, by hand. A key created again in step 2 has a new `id`: its rows take that
-   `key_id`, and its old licences in the field carry the old key text, so those stores
-   activate again with the new key.
+   It prints the new counter: at least the highest `act` in either file.
 
-The signer's log lists every key and `act` signed since the backup, which shows what steps 2
-and 3 must bring back. Then start the service:
+   **If there is no readable set-aside file** (the server was lost), take the highest `act` from
+   the newest off-site copy of the signer's log (its fifth field), add a margin for what was
+   signed after that copy, and set the counter to it. The first statement adds the counter's
+   row when the restored file has none (a backup taken before the first activation); read the
+   printed value back, it must be at least `N`:
+
+   ```sh
+   awk '$2 == "licence" || $2 == "notice" { print $5 }' signatures-YYYYMMDD.log | sort -n | tail -1
+   N=<that act + 1000>
+   sudo -u stb sqlite3 /var/lib/stb-web/stb.db "
+     INSERT INTO sqlite_sequence (name, seq)
+       SELECT 'activation', 0
+        WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'activation');
+     UPDATE sqlite_sequence SET seq = max(seq, $N) WHERE name = 'activation';
+     SELECT seq FROM sqlite_sequence WHERE name = 'activation';"
+   ```
+
+   Without a set-aside file, step 2 cannot run: what the signer's log names since the
+   backup (keys, moves) is re-entered by hand with the owner.
+2. **Bring back keys and moves** from the set-aside file, in one transaction, so every key
+   keeps its text and `id` and no store has to activate again. The first query must print `0`
+   (no `id` names a different key in the two files; if it prints more, stop and compare by
+   hand). The key rows the restored file lacks are copied, and the others take the set-aside
+   file's edition, update-until, changes and blocks. Then the activations: **first** the rows
+   both files have take the set-aside file's revocations, parts and signing times (the index
+   `activation_one_active` allows one active row per key, so the old row must be revoked
+   before the new one goes in), **then** the missing rows are copied with their own `act`. The
+   last query prints the key and activation counts of both files: each pair must be equal.
+
+   ```sh
+   sudo -u stb sqlite3 /var/lib/stb-web/stb.db "
+     ATTACH '$ASIDE' AS aside;
+     SELECT count(*) FROM main.licence_key AS m JOIN aside.licence_key AS a ON a.id = m.id
+      WHERE a.key <> m.key;
+     BEGIN;
+     INSERT INTO main.licence_key (id, key, buyer_name, whatsapp, store_name, edition,
+                                   update_until, created_at, changed_at, blocked_at, note)
+       SELECT id, key, buyer_name, whatsapp, store_name, edition,
+              update_until, created_at, changed_at, blocked_at, note
+         FROM aside.licence_key WHERE id NOT IN (SELECT id FROM main.licence_key);
+     UPDATE main.licence_key AS k
+        SET edition = a.edition, update_until = a.update_until, changed_at = a.changed_at,
+            blocked_at = a.blocked_at, note = a.note
+       FROM aside.licence_key AS a WHERE a.id = k.id;
+     UPDATE main.activation AS m
+        SET part_a = a.part_a, part_b = a.part_b, revoked_at = a.revoked_at,
+            signed_at = a.signed_at
+       FROM aside.activation AS a WHERE a.act = m.act;
+     INSERT INTO main.activation (act, key_id, part_a, part_b, activated_at, revoked_at,
+                                  signed_at, how, counted)
+       SELECT act, key_id, part_a, part_b, activated_at, revoked_at, signed_at, how, counted
+         FROM aside.activation WHERE act NOT IN (SELECT act FROM main.activation) ORDER BY act;
+     COMMIT;
+     SELECT (SELECT count(*) FROM main.licence_key), (SELECT count(*) FROM aside.licence_key),
+            (SELECT count(*) FROM main.activation), (SELECT count(*) FROM aside.activation);
+     DETACH aside;"
+   ```
+
+   A failing statement inside the transaction leaves the restored file as it was (sqlite3 stops
+   at the error and the open transaction is rolled back when it exits); run step 2 again once
+   the cause is fixed.
+
+The signer's log lists every key and `act` signed since the backup, a cross-check of what
+step 2 brought back. Then start the service:
 
 ```sh
 sudo systemctl start stb-web
@@ -611,5 +669,5 @@ curl -s http://127.0.0.1:8080/healthz         # expect: ok
 A backup from before the licence release has no licence tables (and no counter); restore one
 only to roll back that release (above). Going forward again from it would start the counter at
 1, so apply migration 2 without serving first: any owner command applies pending migrations,
-for example `licence-show` with any key (it then reports the key unknown). Then run steps 1–3
-and only then start the new `stb-web`.
+for example `licence-show` with any key (it then reports the key unknown). Then run steps 1
+and 2 and only then start the new `stb-web`.

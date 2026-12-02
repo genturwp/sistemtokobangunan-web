@@ -69,18 +69,16 @@ impl<K: Eq + Hash + Copy> WindowCounter<K> {
         true
     }
 
-    /// Whether `key` may have one more event at `now`, without counting it: the caller counts
-    /// the event with [`WindowCounter::record`] once it has happened (ruling Z24: only a
-    /// signature that came back counts).
-    pub fn check(&self, key: K, now: Instant) -> bool {
+    /// Takes back one event of `key` counted at `at` by [`WindowCounter::allow`]: a place reserved
+    /// for something that then did not happen (ruling Z28). Nothing changes when no such event
+    /// is still counted.
+    pub fn release(&self, key: K, at: Instant) {
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        self.times(&mut seen, key, now).len() < self.limit
-    }
-
-    /// Counts one event of `key` at `now`, whether or not it was within the limit.
-    pub fn record(&self, key: K, now: Instant) {
-        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        self.times(&mut seen, key, now).push_back(now);
+        if let Some(times) = seen.get_mut(&key)
+            && let Some(index) = times.iter().rposition(|time| *time == at)
+        {
+            times.remove(index);
+        }
     }
 
     /// The instants of `key`'s events still in the window at `now`, making room for `key` in a
@@ -296,21 +294,24 @@ mod tests {
     }
 
     #[test]
-    fn check_does_not_count_and_record_counts_past_the_limit() {
+    fn a_released_place_is_free_again() {
         let counter: WindowCounter<i64> = WindowCounter::new(2, WINDOW, 10);
         let start = Instant::now();
-        for _ in 0..5 {
-            assert!(counter.check(1, start));
-        }
-        counter.record(1, start);
-        counter.record(1, start + Duration::from_secs(60));
-        assert!(!counter.check(1, start + Duration::from_secs(61)));
-        // A record beyond the limit still counts: the event happened. Once the first leaves the
-        // window, the two others still fill it.
-        counter.record(1, start + Duration::from_secs(62));
-        assert!(!counter.check(1, start + WINDOW));
-        assert!(counter.check(1, start + WINDOW + Duration::from_secs(60)));
-        assert!(counter.check(2, start), "another key is not held back");
+        let later = start + Duration::from_secs(60);
+        assert!(counter.allow(1, start));
+        assert!(counter.allow(1, later));
+        assert!(!counter.allow(1, later));
+
+        counter.release(1, later);
+        assert!(counter.allow(1, later), "the released place is free");
+        assert!(!counter.allow(1, later));
+        // A release of nothing counted changes nothing.
+        counter.release(1, start + Duration::from_secs(5));
+        counter.release(2, start);
+        assert!(!counter.allow(1, later));
+        // The first event is still counted: it leaves the window an hour later, not before.
+        assert!(!counter.allow(1, start + WINDOW - Duration::from_secs(1)));
+        assert!(counter.allow(1, start + WINDOW));
     }
 
     #[test]

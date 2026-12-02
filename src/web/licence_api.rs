@@ -11,6 +11,7 @@
 //! never a key, an `act` or a part; `app_version` is read and dropped.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use axum::Json;
@@ -47,9 +48,9 @@ pub const STATUS_PATH: &str = "/api/lisensi/status";
 pub const MAX_BODY: usize = 4 * 1024;
 
 /// Signed answers allowed per licence key in [`SIGN_WINDOW`] (ruling Z22), so one key cannot
-/// spend the signer's hourly cap (ruling L14) for every other store. The count is checked
-/// before anything is written or signed, and only a signature the signer returned counts
-/// (ruling Z24).
+/// spend the signer's hourly cap (ruling L14) for every other store. A place is reserved and
+/// counted under one lock before anything is written or signed, and given back unless the
+/// signer returned a signature (rulings Z24, Z28).
 pub const SIGNS_PER_KEY: usize = 6;
 
 /// The rolling window of [`SIGNS_PER_KEY`]: one hour.
@@ -278,6 +279,7 @@ enum ActivationStep {
     Sign {
         key: Box<KeyRow>,
         activation: Box<ActivationRow>,
+        place: Reservation,
     },
 }
 
@@ -291,14 +293,18 @@ async fn activation(
     let instant = state.licence.clock.now();
     let step = database(&state.db, "licence activation", move |conn| {
         activation_step(conn, &key, &fp, now, |key_id| {
-            may_sign(&signs, key_id, instant)
+            Reservation::take(&signs, key_id, instant)
         })
     })
     .await?;
     match step {
         ActivationStep::Refused(code) => Err(code),
-        ActivationStep::Sign { key, activation } => {
-            let licence = signed(state, key.id, "licence", move |signer, public_key| {
+        ActivationStep::Sign {
+            key,
+            activation,
+            place,
+        } => {
+            let licence = signed(state, place, "licence", move |signer, public_key| {
                 issue::signed_licence(signer, public_key, &key, &activation, now)
             })
             .await?;
@@ -307,15 +313,16 @@ async fn activation(
     }
 }
 
-/// One `Immediate` transaction: the key, its block, the key's count of signed answers
-/// (`may_sign`, ruling Z24), [`repo::activate`], and the activation as stored. Committed before
-/// anything is signed; a refusal writes nothing, so a key at its count moves nothing.
+/// One `Immediate` transaction: the key, its block, a place under the key's count of signed
+/// answers (`reserve`, rulings Z24, Z28), [`repo::activate`], and the activation as stored.
+/// Committed before anything is signed; a refusal writes nothing, so a key at its count moves
+/// nothing. A refusal or an error after the place was taken drops it, which gives it back.
 fn activation_step(
     conn: &mut Connection,
     key: &LicenceKey,
     fp: &[String; 2],
     now: OffsetDateTime,
-    may_sign: impl FnOnce(i64) -> bool,
+    reserve: impl FnOnce(i64) -> Option<Reservation>,
 ) -> rusqlite::Result<ActivationStep> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let Some(key) = repo::find_key(&tx, key)? else {
@@ -324,9 +331,9 @@ fn activation_step(
     if key.blocked_at.is_some() {
         return Ok(ActivationStep::Refused(ErrorCode::Blocked));
     }
-    if !may_sign(key.id) {
+    let Some(place) = reserve(key.id) else {
         return Ok(ActivationStep::Refused(ErrorCode::Busy));
-    }
+    };
     let activated = repo::activate(&tx, key.id, fp, How::Online, false, now)?;
     let step = match (activated.decision, activated.act) {
         (_, Some(act)) => {
@@ -335,6 +342,7 @@ fn activation_step(
             ActivationStep::Sign {
                 key: Box::new(key),
                 activation: Box::new(activation),
+                place,
             }
         }
         (Decision::LimitReached, None) => ActivationStep::Refused(ErrorCode::LimitReached),
@@ -378,15 +386,16 @@ async fn status_check(
         status_step(conn, &key, act, &sent)
     })
     .await?;
-    let signs_left = |key_id| may_sign(&state.licence.signs, key_id, state.licence.clock.now());
+    let reserve = |key_id| {
+        Reservation::take(&state.licence.signs, key_id, state.licence.clock.now())
+            .ok_or(ErrorCode::Busy)
+    };
     match step {
         StatusStep::Refused(code) => Err(code),
         StatusStep::Active => Ok(Answer::Active { licence: None }),
-        StatusStep::Notice { key, .. } | StatusStep::Refresh { key, .. } if !signs_left(key.id) => {
-            Err(ErrorCode::Busy)
-        }
         StatusStep::Notice { kind, key, act, at } => {
-            let notice = signed(state, key.id, "notice", move |signer, public_key| {
+            let place = reserve(key.id)?;
+            let notice = signed(state, place, "notice", move |signer, public_key| {
                 issue::signed_notice(signer, public_key, kind, &key, act, at)
             })
             .await?;
@@ -400,8 +409,9 @@ async fn status_check(
             stored,
             refreshed,
         } => {
+            let place = reserve(key.id)?;
             let (signed_key, signed_activation) = (key.clone(), refreshed.clone());
-            let licence = signed(state, key.id, "licence", move |signer, public_key| {
+            let licence = signed(state, place, "licence", move |signer, public_key| {
                 issue::signed_licence(signer, public_key, &signed_key, &signed_activation, now)
             })
             .await?;
@@ -520,55 +530,84 @@ where
     })
 }
 
-/// Whether the key `key_id` may have one more signed answer at `now`: fewer than
-/// [`SIGNS_PER_KEY`] in the last [`SIGN_WINDOW`] (ruling Z22). Counts nothing; beyond the count
-/// the answer is `busy` and the signer is not asked.
-fn may_sign(signs: &WindowCounter<i64>, key_id: i64, now: Instant) -> bool {
-    let allowed = signs.check(key_id, now);
-    if !allowed {
-        tracing::warn!(
-            result = "busy",
-            "the key is over its hourly count of signed answers"
-        );
-    }
-    allowed
-}
-
-/// The API's signer for one key: every signature the signer returns is counted against the
-/// key (ruling Z24), also one whose verification then fails, since the signer's cap was spent.
-struct CountingSigner {
-    signer: Arc<dyn Signer>,
+/// A place under a key's count of signed answers ([`SIGNS_PER_KEY`] in any [`SIGN_WINDOW`],
+/// ruling Z22), taken and counted under the counter's one lock (ruling Z28), so concurrent
+/// requests cannot pass the count while signatures are on their way. Dropped without
+/// [`Reservation::keep`], it is given back: a refusal, an error, or a signer that returned no
+/// signature uses no place (ruling Z24).
+struct Reservation {
     signs: Arc<WindowCounter<i64>>,
-    clock: Arc<dyn Clock>,
     key_id: i64,
+    at: Instant,
+    kept: AtomicBool,
 }
 
-impl Signer for CountingSigner {
+impl Reservation {
+    /// The key's next place at `now`, or `None` (logged) when it has none left: the answer is
+    /// then `busy` and the signer is not asked.
+    fn take(signs: &Arc<WindowCounter<i64>>, key_id: i64, now: Instant) -> Option<Reservation> {
+        if signs.allow(key_id, now) {
+            Some(Reservation {
+                signs: Arc::clone(signs),
+                key_id,
+                at: now,
+                kept: AtomicBool::new(false),
+            })
+        } else {
+            tracing::warn!(
+                result = "busy",
+                "the key is over its hourly count of signed answers"
+            );
+            None
+        }
+    }
+
+    /// Keeps the place: a signature came back.
+    fn keep(&self) {
+        self.kept.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        if !self.kept.load(Ordering::SeqCst) {
+            self.signs.release(self.key_id, self.at);
+        }
+    }
+}
+
+/// The API's signer for one request: a signature the signer returns keeps the request's place
+/// under the key's count, also one whose verification then fails, since the signer's cap was
+/// spent (ruling Z24).
+struct ReservedSigner {
+    signer: Arc<dyn Signer>,
+    place: Reservation,
+}
+
+impl Signer for ReservedSigner {
     fn sign(&self, payload: &[u8]) -> Result<[u8; 64], SignerError> {
         let signature = self.signer.sign(payload)?;
-        self.signs.record(self.key_id, self.clock.now());
+        self.place.keep();
         Ok(signature)
     }
 }
 
 /// Runs `f` with the signer and the public key of `kid` 1 on a blocking thread, outside any
-/// database lock; a failure is logged and answered `busy` (rulings L11, Z21). A signature the
-/// signer returns counts against the key `key_id` ([`CountingSigner`]); the caller has checked
-/// the count with [`may_sign`] before anything was written or signed.
+/// database lock; a failure is logged and answered `busy` (rulings L11, Z21). `place` is the
+/// request's reserved place under the key's count: kept if the signer returns a signature,
+/// given back otherwise ([`ReservedSigner`]).
 async fn signed<F>(
     state: &AppState,
-    key_id: i64,
+    place: Reservation,
     what: &'static str,
     f: F,
 ) -> Result<String, ErrorCode>
 where
     F: FnOnce(&dyn Signer, &[u8; 32]) -> Result<String, IssueError> + Send + 'static,
 {
-    let signer = CountingSigner {
+    let signer = ReservedSigner {
         signer: Arc::clone(&state.licence.signer),
-        signs: Arc::clone(&state.licence.signs),
-        clock: Arc::clone(&state.licence.clock),
-        key_id,
+        place,
     };
     let public_key = state.config.licence_public_key;
     match tokio::task::spawn_blocking(move || f(&signer, &public_key)).await {

@@ -841,6 +841,103 @@ async fn signer_failures_do_not_use_the_keys_count() {
     assert_eq!(api.counts(), (0, 1, 1));
 }
 
+/// Signs with the test seed after a pause, so concurrent requests are all signing at once; counts
+/// what it is asked.
+struct SlowSigner(AtomicUsize);
+
+impl Signer for SlowSigner {
+    fn sign(&self, payload: &[u8]) -> Result<[u8; 64], SignerError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        TestSigner { seed: SEED }.sign(payload)
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_activations_of_one_key_get_at_most_six_signatures() {
+    // Ruling Z28: the place is taken and counted under one lock before signing, so a burst
+    // cannot pass the count while the first signatures are still on their way.
+    let api = api();
+    let slow = Arc::new(SlowSigner(AtomicUsize::new(0)));
+    let app = api.with_signer(Arc::clone(&slow) as Arc<dyn Signer>);
+    let body = activation_body(&api, &pc("one"));
+
+    let tasks: Vec<_> = (0..12)
+        .map(|i| {
+            let (app, body) = (app.clone(), body.clone());
+            tokio::spawn(async move {
+                let client = format!("198.51.100.{i}");
+                send(&app, ACTIVATE, body, Some(&client)).await
+            })
+        })
+        .collect();
+    let (mut signed, mut busy) = (0, 0);
+    for task in tasks {
+        let (status, answer) = task.await.unwrap();
+        match status {
+            StatusCode::OK => {
+                assert_eq!(answer["result"], "licence", "{answer}");
+                signed += 1;
+            }
+            StatusCode::SERVICE_UNAVAILABLE => {
+                assert_eq!(answer, error("busy"));
+                busy += 1;
+            }
+            other => panic!("{other}: {answer}"),
+        }
+    }
+
+    assert_eq!((signed, busy), (SIGNS_PER_KEY, 12 - SIGNS_PER_KEY));
+    assert_eq!(slow.0.load(Ordering::SeqCst), SIGNS_PER_KEY);
+    assert_eq!(api.counts(), (0, 1, 1));
+}
+
+#[tokio::test]
+async fn a_move_refused_by_the_limit_gives_its_place_back() {
+    let api = api();
+    let switch = SwitchSigner::new(UP);
+    let app = api.with_signer(Arc::clone(&switch) as Arc<dyn Signer>);
+    // Three counted moves over 30 days; then, within one hour, refused moves.
+    send(
+        &app,
+        ACTIVATE,
+        activation_body(&api, &pc("one")),
+        Some(CLIENT),
+    )
+    .await;
+    for name in ["two", "three", "four"] {
+        api.clock.advance(Duration::days(10));
+        let (status, answer) = send(
+            &app,
+            ACTIVATE,
+            activation_body(&api, &pc(name)),
+            Some(CLIENT),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+    }
+    api.clock.advance(Duration::days(1));
+    for i in 0..SIGNS_PER_KEY {
+        let (_, answer) = send(
+            &app,
+            ACTIVATE,
+            activation_body(&api, &pc("five")),
+            Some(CLIENT),
+        )
+        .await;
+        assert_eq!(answer, error("limit_reached"), "attempt {i}");
+    }
+
+    // The refusals took no place: the current PC still gets its six signed answers.
+    let four = activation_body(&api, &pc("four"));
+    for i in 0..SIGNS_PER_KEY {
+        let (status, answer) = send(&app, ACTIVATE, four.clone(), Some(CLIENT)).await;
+        assert_eq!(status, StatusCode::OK, "answer {i}: {answer}");
+    }
+    let (status, _) = send(&app, ACTIVATE, four, Some(CLIENT)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
 #[tokio::test]
 async fn the_api_signs_through_a_real_signer_on_its_socket() {
     // Router -> SocketSigner -> SigningService on a socket -> verification -> the answer, which
