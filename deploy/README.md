@@ -616,9 +616,11 @@ step 7 gives it):
    Without a set-aside file, step 2 cannot run: what the signer's log names since the
    backup (keys, moves) is re-entered by hand with the owner.
 2. **Bring back keys and moves** from the set-aside file, in one transaction, so every key
-   keeps its text and `id` and no store has to activate again. The first query must print `0`
-   (no `id` names a different key in the two files; if it prints more, stop and compare by
-   hand). The key rows the restored file lacks are copied, and the others take the set-aside
+   keeps its text and `id` and no store has to activate again. A guard runs first, in its own
+   `sqlite3` call: it counts the `id`s that name a different key in the two files, and the copy
+   runs only when that count is `0`. Any other answer (a count, or nothing because the guard
+   itself failed) prints `stop: …` and copies nothing: compare the two files by hand. The key
+   rows the restored file lacks are copied, and the others take the set-aside
    file's edition, update-until, changes and blocks. Then the activations: **first** the rows
    both files have take the set-aside file's revocations, parts and signing times (the index
    `activation_one_active` allows one active row per key, so the old row must be revoked
@@ -626,10 +628,15 @@ step 7 gives it):
    last query prints the key and activation counts of both files: each pair must be equal.
 
    ```sh
-   sudo -u stb sqlite3 /var/lib/stb-web/stb.db "
+   CLASH=$(sudo -u stb sqlite3 /var/lib/stb-web/stb.db "
      ATTACH '$ASIDE' AS aside;
      SELECT count(*) FROM main.licence_key AS m JOIN aside.licence_key AS a ON a.id = m.id
-      WHERE a.key <> m.key;
+      WHERE a.key <> m.key;")
+   if [ "$CLASH" != 0 ]; then
+     echo "stop: the guard answered '$CLASH', not 0; nothing was copied"
+   else
+   sudo -u stb sqlite3 /var/lib/stb-web/stb.db "
+     ATTACH '$ASIDE' AS aside;
      BEGIN;
      INSERT INTO main.licence_key (id, key, buyer_name, whatsapp, store_name, edition,
                                    update_until, created_at, changed_at, blocked_at, note)
@@ -652,7 +659,10 @@ step 7 gives it):
      SELECT (SELECT count(*) FROM main.licence_key), (SELECT count(*) FROM aside.licence_key),
             (SELECT count(*) FROM main.activation), (SELECT count(*) FROM aside.activation);
      DETACH aside;"
+   fi
    ```
+
+   (An `if` rather than `exit`: `exit` would close the SSH session.)
 
    A failing statement inside the transaction leaves the restored file as it was (sqlite3 stops
    at the error and the open transaction is rolled back when it exits); run step 2 again once
