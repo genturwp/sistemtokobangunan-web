@@ -1,23 +1,22 @@
 //! Reading and writing `licence_key` and `activation` (migration 0002, ADR-0105 §1).
 //!
 //! Every function takes a `&Connection`, so the API and the server commands can run several in
-//! one transaction (a `rusqlite::Transaction` derefs to one). One activation request is one
-//! `Immediate` transaction: read the state ([`active_activation`], [`has_activations`],
-//! [`counted_moves_since`]), decide ([`super::rules::decide`]), [`revoke`] the old activation
-//! **before** [`record_activation`] records the new one (the table allows one active activation
-//! per key), and [`mark_signed`] once the licence is signed.
+//! one transaction (a `rusqlite::Transaction` derefs to one). An activation request is
+//! [`activate`] inside one `Immediate` transaction the caller opens (after refusing an unknown
+//! or blocked key) and commits; the licence is signed after the commit.
 //!
 //! Timestamps are stored as RFC 3339 in UTC, truncated to the second (`2026-12-02T03:04:05Z`),
 //! so they compare correctly as text; dates as `YYYY-MM-DD`.
 
 use rusqlite::types::Type;
-use rusqlite::{Connection, OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, params};
 use stb_licence::{LicenceEdition, LicenceKey};
 use time::format_description::BorrowedFormatItem;
 use time::format_description::well_known::Rfc3339;
 use time::macros::format_description;
 use time::{Date, OffsetDateTime, UtcOffset};
 
+use super::rules::{self, Decision};
 use super::{ActivationRow, How, KeyRow, NewKey};
 
 /// How a date is stored.
@@ -30,6 +29,61 @@ const KEY_COLUMNS: &str = "id, key, buyer_name, whatsapp, store_name, edition, u
 /// The columns of `activation`, in [`activation_row`]'s order.
 const ACTIVATION_COLUMNS: &str =
     "act, key_id, part_a, part_b, activated_at, revoked_at, signed_at, how, counted";
+
+/// What [`activate`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Activated {
+    /// The rule that applied.
+    pub decision: Decision,
+    /// The activation to sign a licence for; `None` when the request was refused.
+    pub act: Option<i64>,
+}
+
+/// Runs one activation request of the key for the PC with parts `fp` (ADR-0105 §2–§3): reads the
+/// key's state, [`rules::decide`]s, and for a move [`revoke`]s the old activation **before**
+/// [`record_activation`] records the new one (the table allows one active activation per key).
+/// The first activation is recorded not counted, a move counted. Then [`mark_signed`] at `now`,
+/// the time the caller writes as the licence's `issued`. A refused request
+/// ([`Decision::LimitReached`], [`Decision::UnreadablePc`]) writes nothing.
+///
+/// `tx` must be an `Immediate` transaction, so two requests for one key cannot both read the
+/// same state. On an error the caller drops it uncommitted, which undoes a revoke already made.
+/// A signing that fails after the commit is retried by the same PC, which is then
+/// [`Decision::SamePc`] and counts nothing more.
+pub fn activate(
+    tx: &Transaction<'_>,
+    key_id: i64,
+    fp: &[String; 2],
+    how: How,
+    force: bool,
+    now: OffsetDateTime,
+) -> rusqlite::Result<Activated> {
+    let active = active_activation(tx, key_id)?;
+    let had_any = has_activations(tx, key_id)?;
+    let moves = counted_moves_since(tx, key_id, now - rules::MOVE_WINDOW)?;
+    let decision = rules::decide(active.as_ref(), had_any, moves, fp, force);
+    let act = match decision {
+        Decision::SamePc { act } => act,
+        Decision::First => record_activation(tx, key_id, fp, how, false, now)?,
+        Decision::Move { revoke: old } => {
+            if let Some(old) = old {
+                revoke(tx, old, now)?;
+            }
+            record_activation(tx, key_id, fp, how, true, now)?
+        }
+        Decision::LimitReached | Decision::UnreadablePc => {
+            return Ok(Activated {
+                decision,
+                act: None,
+            });
+        }
+    };
+    mark_signed(tx, act, fp, now)?;
+    Ok(Activated {
+        decision,
+        act: Some(act),
+    })
+}
 
 /// Stores a new key and returns its id. A key already stored is refused (UNIQUE).
 pub fn create_key(conn: &Connection, new: &NewKey, now: OffsetDateTime) -> rusqlite::Result<i64> {
@@ -138,9 +192,11 @@ pub fn revoke(conn: &Connection, act: i64, now: OffsetDateTime) -> rusqlite::Res
     one_row(changed)
 }
 
-/// Records that a licence for `act` was signed at `now` with the parts `fp`: a PC that changed
-/// one part keeps its `act` and from now on is known by its current parts (ADR-0102 §2). An
-/// unknown `act` is [`rusqlite::Error::QueryReturnedNoRows`].
+/// Records that a licence for the active activation `act` is signed at `now` for the parts
+/// `fp`: a PC that changed one part keeps its `act` and from now on is known by its current
+/// parts (ADR-0102 §2). A part sent as `""` keeps the stored one, so a value the PC failed to
+/// read once never wipes a known part. An unknown or revoked `act` is
+/// [`rusqlite::Error::QueryReturnedNoRows`].
 pub fn mark_signed(
     conn: &Connection,
     act: i64,
@@ -149,7 +205,9 @@ pub fn mark_signed(
 ) -> rusqlite::Result<()> {
     let [part_a, part_b] = fp;
     let changed = conn.execute(
-        "UPDATE activation SET part_a = ?2, part_b = ?3, signed_at = ?4 WHERE act = ?1",
+        "UPDATE activation SET part_a = coalesce(nullif(?2, ''), part_a), \
+         part_b = coalesce(nullif(?3, ''), part_b), signed_at = ?4 \
+         WHERE act = ?1 AND revoked_at IS NULL",
         params![act, part_a, part_b, stored_time(now)?],
     )?;
     one_row(changed)
@@ -157,7 +215,9 @@ pub fn mark_signed(
 
 /// Changes the key's edition and/or update-until (an upgrade or a renewal) and sets
 /// `changed_at`, so the store's next status check brings a newly signed licence (ADR-0104). A
-/// `None` keeps the stored value. An unknown key is [`rusqlite::Error::QueryReturnedNoRows`].
+/// `None` keeps the stored value; both `None` is refused with [`NothingToChange`] (as a
+/// [`rusqlite::Error::ToSqlConversionFailure`]) and changes nothing. An unknown key is
+/// [`rusqlite::Error::QueryReturnedNoRows`].
 pub fn change_key(
     conn: &Connection,
     key_id: i64,
@@ -165,6 +225,11 @@ pub fn change_key(
     update_until: Option<Date>,
     now: OffsetDateTime,
 ) -> rusqlite::Result<()> {
+    if edition.is_none() && update_until.is_none() {
+        return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+            NothingToChange,
+        )));
+    }
     let update_until = update_until.map(stored_day).transpose()?;
     let changed = conn.execute(
         "UPDATE licence_key SET edition = coalesce(?2, edition), \
@@ -279,6 +344,11 @@ fn bad_column(
 ) -> rusqlite::Error {
     rusqlite::Error::FromSqlConversionFailure(column, Type::Text, Box::new(error))
 }
+
+/// [`change_key`] was given neither an edition nor an update-until.
+#[derive(Debug, thiserror::Error)]
+#[error("nothing to change: give an edition or an update-until")]
+pub struct NothingToChange;
 
 /// A stored text outside the values a CHECK allows.
 #[derive(Debug, thiserror::Error)]

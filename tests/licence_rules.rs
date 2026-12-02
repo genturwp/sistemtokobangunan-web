@@ -1,7 +1,5 @@
 //! The licence tables and the activation rules (ADR-0105 §1–§3, plan 27 Task 4).
 
-use std::path::PathBuf;
-
 use rusqlite::{Connection, TransactionBehavior};
 use stb_licence::{LicenceEdition, LicenceKey, PartKind, fingerprint_part};
 use stb_web::db::Db;
@@ -54,8 +52,8 @@ fn active_row(act: i64, fp: [String; 2]) -> ActivationRow {
     }
 }
 
-/// One activation request the way the API and the server commands run it: read, decide,
-/// revoke, record and mark signed in one transaction. Returns the decision and the `act` signed.
+/// One activation request as the API and the server commands run it: [`repo::activate`] in one
+/// `Immediate` transaction, committed. Returns the decision and the `act` to sign.
 fn activate(
     conn: &mut Connection,
     key_id: i64,
@@ -67,24 +65,9 @@ fn activate(
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .unwrap();
-    let active = repo::active_activation(&tx, key_id).unwrap();
-    let had_any = repo::has_activations(&tx, key_id).unwrap();
-    let moves = repo::counted_moves_since(&tx, key_id, now - MOVE_WINDOW).unwrap();
-    let decision = rules::decide(active.as_ref(), had_any, moves, fp, force);
-    let act = match decision {
-        Decision::SamePc { act } => act,
-        Decision::First => repo::record_activation(&tx, key_id, fp, how, false, now).unwrap(),
-        Decision::Move { revoke } => {
-            if let Some(old) = revoke {
-                repo::revoke(&tx, old, now).unwrap();
-            }
-            repo::record_activation(&tx, key_id, fp, how, true, now).unwrap()
-        }
-        Decision::LimitReached | Decision::UnreadablePc => return (decision, None),
-    };
-    repo::mark_signed(&tx, act, fp, now).unwrap();
+    let activated = repo::activate(&tx, key_id, fp, how, force, now).unwrap();
     tx.commit().unwrap();
-    (decision, Some(act))
+    (activated.decision, activated.act)
 }
 
 /// A database with one key; returns the database and the key's id.
@@ -463,39 +446,13 @@ fn timestamps_are_stored_in_utc_to_the_second() {
     assert_eq!(row.signed_at, None);
 }
 
-/// A database file in the temp directory, removed with its WAL files before use and on drop.
-struct TempDbFile(PathBuf);
-
-impl TempDbFile {
-    fn new(name: &str) -> TempDbFile {
-        let file = TempDbFile(
-            std::env::temp_dir().join(format!("stb-web-licence-{name}-{}.db", std::process::id())),
-        );
-        file.remove();
-        file
-    }
-
-    fn remove(&self) {
-        for suffix in ["", "-wal", "-shm", "-journal"] {
-            let mut file = self.0.as_os_str().to_owned();
-            file.push(suffix);
-            let _ = std::fs::remove_file(file);
-        }
-    }
-}
-
-impl Drop for TempDbFile {
-    fn drop(&mut self) {
-        self.remove();
-    }
-}
-
 #[test]
 fn migration_2_applies_and_refuses_a_bad_edition() {
     // A version-1 database (the live site's today) with a lead in it.
-    let file = TempDbFile::new("v1");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stb.db");
     {
-        let conn = Connection::open(&file.0).unwrap();
+        let conn = Connection::open(&path).unwrap();
         conn.execute_batch(include_str!("../migrations/0001_lead.sql"))
             .unwrap();
         conn.pragma_update(None, "user_version", 1).unwrap();
@@ -506,7 +463,7 @@ fn migration_2_applies_and_refuses_a_bad_edition() {
         )
         .unwrap();
     }
-    let db = Db::open(&file.0).unwrap();
+    let db = Db::open(&path).unwrap();
     let conn = db.lock_blocking();
     let (version, leads, tables): (i64, i64, i64) = conn
         .query_row(
@@ -553,4 +510,158 @@ fn migration_2_applies_and_refuses_a_bad_edition() {
         .is_err()
     );
     insert_activation("online", 0).unwrap();
+}
+
+#[test]
+fn a_failure_after_the_revoke_leaves_the_old_activation_active() {
+    let (db, id) = db_with_key();
+    let mut conn = db.lock_blocking();
+    let (_, first) = activate(&mut conn, id, &pc("one"), How::Online, false, day(0));
+    // Any insert into `activation` now fails: the move's record, after its revoke.
+    conn.execute_batch(
+        "CREATE TEMP TRIGGER fail_record BEFORE INSERT ON activation \
+         BEGIN SELECT RAISE(ABORT, 'record fails'); END;",
+    )
+    .unwrap();
+    {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        let result = repo::activate(&tx, id, &pc("two"), How::Online, false, day(1));
+        assert!(result.is_err(), "{result:?}");
+        // Dropped without commit: rolled back.
+    }
+    conn.execute_batch("DROP TRIGGER temp.fail_record").unwrap();
+
+    let active = repo::active_activation(&conn, id).unwrap().unwrap();
+    assert_eq!(Some(active.act), first);
+    assert_eq!(active.revoked_at, None);
+    assert_eq!(active.fp, pc("one"));
+    assert_eq!(active.signed_at, Some(day(0)));
+    let rows: i64 = conn
+        .query_row("SELECT count(*) FROM activation", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 1);
+}
+
+/// `act, how, counted, revoked_at, signed_at` of one `activation` row.
+type ActivationColumns = (i64, String, bool, Option<String>, Option<String>);
+
+#[test]
+fn activate_records_first_uncounted_and_moves_counted() {
+    let (db, id) = db_with_key();
+    let mut conn = db.lock_blocking();
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .unwrap();
+    let first = repo::activate(&tx, id, &pc("one"), How::RequestCode, false, day(0)).unwrap();
+    assert_eq!(first.decision, Decision::First);
+    let moved = repo::activate(&tx, id, &pc("two"), How::Online, false, day(1)).unwrap();
+    assert_eq!(moved.decision, Decision::Move { revoke: first.act });
+    let refused = repo::activate(
+        &tx,
+        id,
+        &[String::new(), String::new()],
+        How::Online,
+        false,
+        day(2),
+    )
+    .unwrap();
+    assert_eq!(refused.decision, Decision::UnreadablePc);
+    assert_eq!(refused.act, None);
+    tx.commit().unwrap();
+
+    let rows: Vec<ActivationColumns> = conn
+        .prepare("SELECT act, how, counted, revoked_at, signed_at FROM activation ORDER BY act")
+        .unwrap()
+        .query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+        })
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let (a, b) = (first.act.unwrap(), moved.act.unwrap());
+    assert_eq!(
+        rows,
+        [
+            (
+                a,
+                "request_code".to_string(),
+                false,
+                Some("2027-01-05T02:00:00Z".to_string()),
+                Some("2027-01-04T02:00:00Z".to_string())
+            ),
+            (
+                b,
+                "online".to_string(),
+                true,
+                None,
+                Some("2027-01-05T02:00:00Z".to_string())
+            ),
+        ]
+    );
+}
+
+#[test]
+fn an_unread_part_never_wipes_a_known_one() {
+    let (db, id) = db_with_key();
+    let mut conn = db.lock_blocking();
+    let [a, b] = pc("one");
+    let (_, act) = activate(&mut conn, id, &pc("one"), How::Online, false, day(0));
+    // Same PC, part B unread this time: B stays known.
+    let (decision, again) = activate(
+        &mut conn,
+        id,
+        &[a.clone(), String::new()],
+        How::Online,
+        false,
+        day(1),
+    );
+    assert_eq!(decision, Decision::SamePc { act: act.unwrap() });
+    assert_eq!(again, act);
+    let row = repo::active_activation(&conn, id).unwrap().unwrap();
+    assert_eq!(row.fp, [a.clone(), b.clone()]);
+    assert_eq!(row.signed_at, Some(day(1)));
+    // Part A changed and B read again: A is replaced, B kept.
+    let [x, _] = pc("two");
+    activate(
+        &mut conn,
+        id,
+        &[x.clone(), b.clone()],
+        How::Online,
+        false,
+        day(2),
+    );
+    let row = repo::active_activation(&conn, id).unwrap().unwrap();
+    assert_eq!(row.fp, [x, b]);
+}
+
+#[test]
+fn mark_signed_refuses_a_revoked_activation() {
+    let (db, id) = db_with_key();
+    let mut conn = db.lock_blocking();
+    let (_, old) = activate(&mut conn, id, &pc("one"), How::Online, false, day(0));
+    activate(&mut conn, id, &pc("two"), How::Online, false, day(1));
+    let old = old.unwrap();
+    assert!(repo::mark_signed(&conn, old, &pc("three"), day(2)).is_err());
+    let (part_a, signed_at): (String, String) = conn
+        .query_row(
+            "SELECT part_a, signed_at FROM activation WHERE act = ?1",
+            [old],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(part_a, pc("one")[0]);
+    assert_eq!(signed_at, "2027-01-04T02:00:00Z");
+}
+
+#[test]
+fn change_key_with_nothing_to_change_is_refused() {
+    let (db, id) = db_with_key();
+    let conn = db.lock_blocking();
+    repo::change_key(&conn, id, Some(LicenceEdition::Pro), None, day(1)).unwrap();
+    assert!(repo::change_key(&conn, id, None, None, day(2)).is_err());
+    let row = repo::find_key(&conn, &key(7)).unwrap().unwrap();
+    assert_eq!(row.changed_at, Some(day(1)));
+    assert_eq!(row.edition, LicenceEdition::Pro);
 }
