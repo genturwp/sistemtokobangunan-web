@@ -344,7 +344,7 @@ mod tests {
             .lock_blocking()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
     }
 
     #[test]
@@ -456,7 +456,7 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!((version, rows), (1, 1));
+        assert_eq!((version, rows), (2, 1));
     }
 
     #[test]

@@ -25,7 +25,10 @@ pub struct Db {
 
 /// Schema migrations, in order: (version, SQL). Version `n` is applied when
 /// `PRAGMA user_version` is below `n`. Append only; never edit a released migration.
-const MIGRATIONS: &[(i64, &str)] = &[(1, include_str!("../migrations/0001_lead.sql"))];
+const MIGRATIONS: &[(i64, &str)] = &[
+    (1, include_str!("../migrations/0001_lead.sql")),
+    (2, include_str!("../migrations/0002_licence.sql")),
+];
 
 /// How long a statement waits for a lock held by another connection.
 const BUSY_TIMEOUT: Duration = Duration::from_millis(5000);
@@ -104,13 +107,13 @@ mod tests {
     use crate::test_support::TempDbFile;
 
     #[tokio::test]
-    async fn migrations_set_user_version_1() {
+    async fn migrations_set_user_version_2() {
         let db = Db::open_in_memory().unwrap();
         let version: i64 = db
             .call(|conn| conn.query_row("PRAGMA user_version", [], |row| row.get(0)))
             .await
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
         let tables: i64 = db
             .call(|conn| {
                 conn.query_row(
@@ -173,7 +176,7 @@ mod tests {
             .await
             .unwrap();
 
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
         assert_eq!(rows, 1);
     }
 
@@ -184,7 +187,7 @@ mod tests {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
     }
 
     #[test]
@@ -202,7 +205,7 @@ mod tests {
                 result,
                 Err(DbError::UnknownVersion {
                     found: 99,
-                    known: 1
+                    known: 2
                 })
             ),
             "got {result:?}"

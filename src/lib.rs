@@ -4,6 +4,7 @@ pub mod admin_cli;
 pub mod config;
 pub mod db;
 pub mod lead;
+pub mod licence;
 pub mod phone;
 pub mod web;
 

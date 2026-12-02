@@ -16,10 +16,14 @@ path = "src/main.rs"
 [dependencies]
 askama = "0.16.1"
 axum = "0.8.9"
+# Licence keys from the operating system's random source (ADR-0105 §8).
+getrandom = "0.4.3"
 rusqlite = { version = "0.41.1", features = ["bundled", "backup"] }
 serde = { version = "1.0.229", features = ["derive"] }
+# The licence formats, shared with the app: keys, fingerprint parts, signed licences (ADR-0101 §1).
+stb-licence = { path = "../app/crates/licence" }
 thiserror = "2.0.21"
-time = { version = "0.3.55", features = ["formatting"] }
+time = { version = "0.3.55", features = ["formatting", "parsing", "macros"] }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "signal"] }
 tower-http = { version = "0.7.1", features = ["fs"] }
 tracing = "0.1.44"
