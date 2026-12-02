@@ -1,0 +1,66 @@
+# systemd unit for stb-signer, the only process that reads the licence private key (ADR-0004,
+# ADR-0105 §4). Install as /etc/systemd/system/stb-signer.service; see deploy/README.md.
+#
+# Layout on the server:
+#   /opt/stb-web/stb-signer                 the release binary (built with stb-web)
+#   /etc/stb-signer/licence-key             the seed, owner stb-signer, mode 0400 (dir 0700)
+#   /run/stb-signer/stb-signer.sock         the socket stb-web asks (mode 0660, group stb)
+#   /var/lib/stb-signer/signatures.log      one line per signature (mode 0600)
+#
+# The process runs as user stb-signer with group stb, so the socket it creates belongs to group
+# stb: stb-web (user stb) may connect, nobody else. It needs nothing but its key, its socket
+# and its log: no network, no devices, no capabilities.
+
+[Unit]
+Description=SistemTokoBangunan licence signer (stb-signer)
+
+[Service]
+Type=simple
+User=stb-signer
+Group=stb
+# /run/stb-signer, owned stb-signer:stb, mode 0750: the stb group may reach the socket in it but
+# not create or remove anything there. Removed when the service stops.
+RuntimeDirectory=stb-signer
+RuntimeDirectoryMode=0750
+# /var/lib/stb-signer for the log, owned stb-signer:stb, mode 0700: the stb group cannot read it.
+StateDirectory=stb-signer
+StateDirectoryMode=0700
+UMask=0077
+ExecStart=/opt/stb-web/stb-signer serve --key /etc/stb-signer/licence-key --socket /run/stb-signer/stb-signer.sock --log /var/lib/stb-signer/signatures.log
+Restart=on-failure
+RestartSec=5
+
+# Hardening, as stb-web.service ...
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+# ... and more, since the signer needs only a Unix socket in /run/stb-signer. A path-bound Unix
+# socket is reachable across network namespaces, so stb-web still connects.
+PrivateNetwork=true
+RestrictAddressFamilies=AF_UNIX
+IPAddressDeny=any
+PrivateDevices=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectKernelLogs=true
+ProtectControlGroups=true
+ProtectClock=true
+ProtectHostname=true
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=true
+RestrictRealtime=true
+RestrictSUIDSGID=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+# No core dump: it would hold the key.
+LimitCORE=0
+
+[Install]
+WantedBy=multi-user.target

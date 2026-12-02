@@ -140,6 +140,14 @@ pub fn find_activation(conn: &Connection, act: i64) -> rusqlite::Result<Option<A
     .optional()
 }
 
+/// Every activation of the key, oldest first (`licence-show`).
+pub fn activations_of(conn: &Connection, key_id: i64) -> rusqlite::Result<Vec<ActivationRow>> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {ACTIVATION_COLUMNS} FROM activation WHERE key_id = ?1 ORDER BY act"
+    ))?;
+    stmt.query_map([key_id], activation_row)?.collect()
+}
+
 /// Whether the key was ever activated.
 pub fn has_activations(conn: &Connection, key_id: i64) -> rusqlite::Result<bool> {
     conn.query_row(
@@ -306,8 +314,8 @@ fn activation_row(row: &Row<'_>) -> rusqlite::Result<ActivationRow> {
     })
 }
 
-/// The edition of a stored code.
-fn edition_of(code: &str) -> Option<LicenceEdition> {
+/// The edition of a stored code (`lite`, `standard`, `pro`); `None` for any other text.
+pub fn edition_of(code: &str) -> Option<LicenceEdition> {
     [
         LicenceEdition::Lite,
         LicenceEdition::Standard,

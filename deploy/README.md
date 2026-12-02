@@ -1,14 +1,18 @@
 # Deploying stb-web
 
 How to run sistemtokobangunan.com on one server: the `stb-web` binary under systemd, Caddy in
-front for HTTPS, and a daily database backup by cron (RFC-0001, ADR-0003 in the wiki).
+front for HTTPS, a daily database backup by cron (RFC-0001, ADR-0003 in the wiki), and the
+licence signer `stb-signer`, the only process that reads the licence private key (ADR-0004,
+ADR-0105).
 
 | File | Installed as |
 |---|---|
 | `stb-web.service` | `/etc/systemd/system/stb-web.service` |
+| `stb-signer.service` | `/etc/systemd/system/stb-signer.service` |
 | `env.example` | `/etc/stb-web/env` (owner `stb`, mode 0600, real values filled in) |
 | `Caddyfile` | `/etc/caddy/Caddyfile` |
 | `stb-web-backup.cron` | `/etc/cron.d/stb-web-backup` (owner root, mode 0644, no `.cron` suffix) |
+| (the seed from `stb-signer keygen`) | `/etc/stb-signer/licence-key` (owner `stb-signer`, mode 0400, directory 0700) |
 
 These files target **any x86-64 Linux VPS with systemd and Caddy**. They have not yet been run
 on a Linux server: the unit, Caddyfile and cron syntax are unverified until the first
@@ -34,21 +38,31 @@ Do not deploy publicly until the owner has:
 - Ports 80 and 443 open to the internet (Caddy needs both for certificates). Port 8080 stays
   closed: `stb-web` listens on `127.0.0.1` only.
 
-## 1. Build the binary for Linux x86-64
+## 1. Build the binaries for Linux x86-64
 
-The release binary must be a **Linux x86-64** build. We develop on macOS, and a macOS build
-does not run on the server. Either:
+The release binaries must be **Linux x86-64** builds. We develop on macOS, and a macOS build
+does not run on the server. One build gives both `stb-web` and `stb-signer`. Either:
 
-- **build on the server** (or any x86-64 Linux machine): install Rust with
+- **cross-compile** from macOS with [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild)
+  (needs `zig` and `rustup target add x86_64-unknown-linux-gnu`). This built the release
+  deployed on 2026-11-11 (the server is Ubuntu 24.04); the release with `stb-signer` has not
+  been built this way yet:
+
+  ```sh
+  cargo zigbuild --release --locked --target x86_64-unknown-linux-gnu
+  # gives target/x86_64-unknown-linux-gnu/release/stb-web and .../stb-signer
+  ```
+
+- or **build on the server** (or any x86-64 Linux machine): install Rust with
   [rustup](https://rustup.rs) and a C compiler (SQLite is compiled in; on Debian/Ubuntu
   `apt install build-essential`), copy the repository there, then
 
   ```sh
-  cargo build --release          # gives target/release/stb-web
+  cargo build --release --locked  # gives target/release/stb-web and target/release/stb-signer
   ```
 
-- or **cross-compile** from macOS. This has **not been tried**; do not rely on it until
-  someone has built and run a binary that way.
+The steps below write `target/release/…`; with zigbuild the files are under
+`target/x86_64-unknown-linux-gnu/release/`.
 
 ## 2. User and directories (once)
 
@@ -56,7 +70,16 @@ does not run on the server. Either:
 sudo useradd --system --home-dir /var/lib/stb-web --shell /usr/sbin/nologin stb
 sudo install -d -o stb -g stb -m 0750 /var/lib/stb-web /var/backups/stb-web
 sudo install -d -o root -g root -m 0755 /opt/stb-web /opt/stb-web/static /etc/stb-web
+# The licence signer (ADR-0105 §4): its own user, which no person logs in as, and the key's
+# directory, which only it can enter.
+sudo useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin stb-signer
+sudo install -d -o stb-signer -g root -m 0700 /etc/stb-signer
 ```
+
+`stb-signer` runs with group `stb` (its unit says `Group=stb`), so the socket it creates is
+group `stb` and only `stb-web` (user `stb`) can connect. It needs no membership in `stb` for
+that; systemd sets the group. The unit makes `/run/stb-signer` (0750) and `/var/lib/stb-signer`
+(0700) itself.
 
 `/var/lib/stb-web` must exist before the service starts: the unit lists it in
 `ReadWritePaths=`. The service itself cannot write `/var/backups/stb-web` (only the cron job,
@@ -68,6 +91,7 @@ From the repository root, after the build:
 
 ```sh
 sudo install -o root -g root -m 0755 target/release/stb-web /opt/stb-web/stb-web
+sudo install -o root -g root -m 0755 target/release/stb-signer /opt/stb-web/stb-signer
 sudo cp -R static/. /opt/stb-web/static/
 sudo chown -R root:root /opt/stb-web/static
 ```
@@ -93,11 +117,115 @@ privacy pages; it is checked the same way (one `@` with text on both sides, a `.
 no trailing slash. Keep `KEY=value` lines with no quotes or spaces: systemd and the cron job's
 `/bin/sh` both read this file.
 
-The file is owned by `stb` because the backup cron job runs as `stb` and reads
-`STB_DATABASE_PATH` from it. It holds no password today; keep it 0600 anyway, since later
-plans add secrets here.
+`STB_BIND` stays on `127.0.0.1`. The licence API's rate limit reads the client's address from
+the last `X-Forwarded-For` entry, which Caddy adds; a client reaching `stb-web` directly could
+write that header itself.
 
-## 5. The service
+`STB_SIGNER_SOCKET` is `/run/stb-signer/stb-signer.sock` (the path in `stb-signer.service`).
+`STB_LICENCE_PUBLIC_KEY` is the **public** key `stb-signer keygen` printed (step 5a); never the
+seed. `stb-web` checks every signature the signer returns with it, and refuses to start when
+either is missing or the key is not 32 bytes of base32 (the placeholder is refused).
+
+The file is owned by `stb` because the backup cron job and the licence commands run as `stb`
+and read it. It holds no password today; keep it 0600 anyway, since later plans add secrets
+here.
+
+## 5a. The licence key (once, the owner)
+
+The key pair is made on the **owner's laptop**, never on the server, so the offline copy never
+has to leave the server (ADR-0105 §5):
+
+```sh
+stb-signer keygen licence-key     # a macOS build of this repo: cargo run --bin stb-signer -- keygen licence-key
+```
+
+It writes the seed to `licence-key` (mode 0600, never over an existing file) and prints the
+**public key** on one line. The public key is not secret: it goes into `STB_LICENCE_PUBLIC_KEY`
+(step 4) and into the app as `kid` 1. The seed is the secret:
+
+1. Store the seed's text in the password manager (the encrypted offline copy of ADR-0004).
+2. Copy it to the server, from the laptop, through the multiplexed SSH connection (`HOST` as
+   in `.claude/local.md`):
+
+   ```sh
+   ssh HOST 'sudo sh -c "umask 077 && cat > /etc/stb-signer/licence-key && chown stb-signer:root /etc/stb-signer/licence-key && chmod 0400 /etc/stb-signer/licence-key"' < licence-key
+   ssh HOST 'sudo ls -l /etc/stb-signer'    # expect: -r-------- 1 stb-signer root ... licence-key
+   ```
+
+3. Delete the laptop copy (`rm licence-key`, and empty the Trash if it went there).
+
+The signer refuses a seed file whose mode is not 0400 or 0600. Backups of the database never
+hold the key. A VPS snapshot of the whole disk does: if snapshots are switched on, they hold
+the key too.
+
+## 5b. The signer
+
+```sh
+sudo install -o root -g root -m 0644 deploy/stb-signer.service /etc/systemd/system/stb-signer.service
+sudo systemd-analyze verify /etc/systemd/system/stb-signer.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now stb-signer
+systemctl status stb-signer
+journalctl -u stb-signer -n 5
+```
+
+At start the signer logs one line, `stb-signer: kid 1 public key <KEY>; listening on
+/run/stb-signer/stb-signer.sock`. **Compare `<KEY>` with `STB_LICENCE_PUBLIC_KEY`:**
+
+```sh
+journalctl -u stb-signer -n 20 | grep 'public key'
+sudo grep STB_LICENCE_PUBLIC_KEY /etc/stb-web/env
+```
+
+They must be the same text (and the same as the key built into the app as `kid` 1). If they
+differ, the wrong seed is installed: `stb-web` would refuse every signature (answering `busy`).
+
+Check that only `stb` can reach the socket, and that `stb-web`'s sandbox lets it connect (this
+could not be tested on macOS; `ProtectSystem=strict` makes `/run` read-only, which should not
+stop a connection to a socket):
+
+```sh
+ls -l /run/stb-signer/          # expect: srw-rw---- stb-signer stb ... stb-signer.sock
+sudo systemd-run --wait --pipe -p User=stb -p Group=stb -p ProtectSystem=strict \
+  -p ProtectHome=true -p PrivateTmp=true -p NoNewPrivileges=true \
+  python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); s.connect("/run/stb-signer/stb-signer.sock"); print("connected")'
+                                 # expect: connected
+sudo -u nobody python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); s.connect("/run/stb-signer/stb-signer.sock")'
+                                 # expect: PermissionError
+```
+
+A connection that sends nothing is closed by the signer without signing or logging. If the
+sandboxed check fails with `Read-only file system`, add `ReadWritePaths=/run/stb-signer` to
+`stb-web.service` (the directory's mode still keeps `stb` from creating or removing files
+there). `systemd-analyze security stb-signer` shows how exposed the unit is.
+
+**The signer's log** `/var/lib/stb-signer/signatures.log` gets one line per signature (time,
+kind, key, SHA-256 of the payload; never the payload or the seed), about 130 bytes, and at most
+120 signatures an hour: a few MB a year at most. It is the record of what was signed, so keep
+it. If it ever needs rotating, rotate it yearly and restart the signer (it keeps the file open
+and opens a new one at start), for example `/etc/logrotate.d/stb-signer`:
+
+```text
+/var/lib/stb-signer/signatures.log {
+    yearly
+    rotate 50
+    missingok
+    notifempty
+    nocreate
+    postrotate
+        systemctl restart stb-signer
+    endscript
+}
+```
+
+(`nocreate`: the signer creates the new log with mode 0600 itself; never `copytruncate`, which
+can lose a line written during the copy.)
+
+## 5c. The website service
+
+The signer must be running before `stb-web` answers licence requests (`stb-web.service` wants
+and starts after `stb-signer.service`), and `/etc/stb-web/env` must hold `STB_SIGNER_SOCKET`
+and `STB_LICENCE_PUBLIC_KEY` **before** `stb-web` starts, or it exits at start-up.
 
 ```sh
 sudo install -o root -g root -m 0644 deploy/stb-web.service /etc/systemd/system/stb-web.service
@@ -175,6 +303,45 @@ keep the off-site copy private.
    sudo -u stb sqlite3 /var/lib/stb-web/stb.db "DELETE FROM lead WHERE kind = 'waitlist' AND whatsapp = '+628XXXXXXXXXX';"
    ```
 
+## Licence commands
+
+The owner's licence commands (ADR-0105 §6) run as `stb` with the environment file, like the
+backup, while the service runs. The shell function below (bash or zsh, on the server) saves
+typing:
+
+```sh
+stb() { sudo -u stb sh -c 'set -a && . /etc/stb-web/env && set +a && exec /opt/stb-web/stb-web "$@"' stb-web "$@"; }
+
+stb licence-create --edition standard --store "TB Maju Jaya" --buyer "Budi" --whatsapp 0812xxxxxxxx
+                          # prints only the new key; update-until is 12 months ahead unless
+                          # --update-until YYYY-MM-DD is given
+stb licence-show STB-XXXXX-XXXXX-XXXXX-XXXXX
+stb licence-change STB-XXXXX-XXXXX-XXXXX-XXXXX --edition pro --update-until 2028-12-31
+stb licence-block STB-XXXXX-XXXXX-XXXXX-XXXXX         # a refund
+stb licence-sign-request XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XX /var/lib/stb-web/tb-maju.lic
+```
+
+- `licence-show` prints the key's store, buyer, edition, update-until, block, every activation
+  (`act`, how, counted, times, parts) and the counted moves of the last 365 days. Times are UTC.
+- `licence-change` sets `changed_at`; the store gets the new licence at its next daily check or
+  with *Perbarui lisensi*.
+- `licence-sign-request` reads a store's request code (*Kode permintaan*), records the
+  activation (as the online activation would: the same PC counts nothing; a move counts and is
+  refused beyond 3 in 365 days), signs the licence through the signer and writes it to the
+  file, which must not exist yet. `--force` lets support go beyond the limit (recorded as
+  `support`); it never signs for an unknown or blocked key or an unrecognisable PC. It needs
+  the signer running. Copy the file to the laptop and send it to the store, then delete it:
+
+  ```sh
+  ssh HOST 'sudo cat /var/lib/stb-web/tb-maju.lic' > tb-maju.lic
+  ssh HOST 'sudo rm /var/lib/stb-web/tb-maju.lic'
+  ```
+
+  If it says the activation is recorded but could not be signed, start the signer and run the
+  same command again: it signs the same activation and counts nothing more.
+
+Wrong arguments print the usage with exit 2; a refusal prints `error: …` with exit 1.
+
 ## Routine checks (weekly)
 
 The backup cron job's failures go only to the journal; nobody is notified. Once a week:
@@ -190,20 +357,65 @@ step 7 and fix the cause before the 14-day retention deletes the last good backu
 ## Updating to a new version
 
 ```sh
-# build the new binary first (step 1), then:
+# build the new binaries first (step 1), then:
 sudo -u stb sh -c 'set -a && . /etc/stb-web/env && set +a && /opt/stb-web/stb-web backup /var/backups/stb-web/pre-update-$(date +%Y%m%d%H%M).db'
+sudo cp /opt/stb-web/stb-web /opt/stb-web/stb-web.old       # for a rollback
 sudo install -o root -g root -m 0755 target/release/stb-web /opt/stb-web/stb-web.new
 sudo mv /opt/stb-web/stb-web.new /opt/stb-web/stb-web
+sudo install -o root -g root -m 0755 target/release/stb-signer /opt/stb-web/stb-signer.new
+sudo mv /opt/stb-web/stb-signer.new /opt/stb-web/stb-signer
 sudo cp -R static/. /opt/stb-web/static/
-# add any new STB_* variables from deploy/env.example to /etc/stb-web/env first (this release:
-# STB_CONTACT_EMAIL); `stb-web serve` exits at start-up if a required one is missing
+# add any new STB_* variables from deploy/env.example to /etc/stb-web/env first; `stb-web serve`
+# exits at start-up if a required one is missing
 sudo -e /etc/stb-web/env
+sudo systemctl restart stb-signer
 sudo systemctl restart stb-web
 curl -s http://127.0.0.1:8080/healthz         # expect: ok
 ```
 
-Migrations run when `serve` starts. `pre-update-*.db` files are not deleted by the cron job
-(it only matches `stb-*.db`); remove them by hand once the update is confirmed.
+`stb-web.old` is the previous binary, kept for a rollback; remove it once the update is
+confirmed. Migrations run when `serve` starts.
+`pre-update-*.db` files are not deleted by the cron job (it only matches `stb-*.db`); remove
+them by hand once the update is confirmed.
+
+### First deploy of the licence service (this release)
+
+This release adds the signer, two required variables and migration 2 (the `licence_key` and
+`activation` tables), so its first update follows this order instead of the block above:
+
+1. Make the key on the laptop, store the seed in the password manager and note the public key
+   (step 5a; deleting the laptop copy waits until the seed is on the server).
+2. Build (step 1) and take the pre-update backup (above).
+3. Create the `stb-signer` user and `/etc/stb-signer` (step 2); install both binaries (step 3).
+4. **Add `STB_SIGNER_SOCKET` and `STB_LICENCE_PUBLIC_KEY` to `/etc/stb-web/env`** (step 4). Without
+   them the new `stb-web` does not start.
+5. Copy the seed (step 5a), install and start the signer, compare its public key (step 5b).
+6. Install the new `stb-web.service` (step 5c), `daemon-reload`, restart `stb-web`, check
+   `/healthz`.
+7. Test with a throw-away key: `licence-create --edition standard --store "Uji"`, activate it
+   with `curl` against `https://sistemtokobangunan.com/api/lisensi/aktivasi`, check that the
+   answer opens with the public key, then `licence-block` the test key.
+
+### Rolling back the licence release
+
+The older `stb-web` refuses a database whose schema is newer than it knows (version 2), so
+putting the old binary back alone does not work. Not tried yet; to keep every sign-up and key:
+
+```sh
+sudo systemctl stop stb-web stb-signer
+sudo systemctl disable stb-signer
+sudo -u stb sqlite3 /var/lib/stb-web/stb.db 'PRAGMA user_version = 1;'   # the licence tables stay, unused
+sudo mv /opt/stb-web/stb-web.old /opt/stb-web/stb-web
+sudo install -o root -g root -m 0644 <the previous stb-web.service> /etc/systemd/system/stb-web.service
+sudo systemctl daemon-reload
+sudo systemctl start stb-web
+curl -s http://127.0.0.1:8080/healthz         # expect: ok
+```
+
+The extra variables in `/etc/stb-web/env` do no harm to the old binary. To go forward again,
+set `PRAGMA user_version = 2;` **before** starting the new `stb-web` (otherwise migration 2 runs
+again and fails, since its tables exist). Restoring the pre-update backup instead (below) also
+works, but loses sign-ups and keys made since. Leave `/etc/stb-signer/licence-key` in place.
 
 ## Restoring from a backup
 

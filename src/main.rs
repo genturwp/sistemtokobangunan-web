@@ -1,21 +1,31 @@
-//! `stb-web` binary. Usage: `stb-web serve | waitlist-export <file.csv> | backup <dest.db>`.
+//! `stb-web` binary: `serve`, the owner's commands `waitlist-export` and `backup`, and the
+//! licence server commands `licence-*` (ADR-0105 §6). See [`USAGE`].
 
 use std::net::SocketAddr;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use stb_web::admin_cli;
+use stb_web::admin_cli::{self, LicenceCommand};
 use stb_web::config::{self, Config};
 use stb_web::db::Db;
+use stb_web::licence::How;
+use stb_web::licence::rules::Decision;
 use stb_web::signer::{SocketSigner, SystemClock};
 use stb_web::web::licence_api::LicenceApi;
 use stb_web::web::{AppState, router};
+use time::OffsetDateTime;
 use tracing_subscriber::EnvFilter;
 
 const USAGE: &str = "usage: stb-web serve
        stb-web waitlist-export <file.csv>
-       stb-web backup <dest.db>";
+       stb-web backup <dest.db>
+       stb-web licence-create --edition <lite|standard|pro> --store <name> [--buyer <name>]
+                              [--whatsapp <no>] [--update-until YYYY-MM-DD]
+       stb-web licence-show <key>
+       stb-web licence-change <key> [--edition <lite|standard|pro>] [--update-until YYYY-MM-DD]
+       stb-web licence-block <key>
+       stb-web licence-sign-request <code> <out.lic> [--force]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -36,6 +46,10 @@ fn main() -> ExitCode {
         ["backup", dest] => {
             init_tracing(true);
             backup(Path::new(dest))
+        }
+        [name, ..] if name.starts_with("licence-") => {
+            init_tracing(true);
+            licence(&args.iter().map(String::as_str).collect::<Vec<_>>())
         }
         _ => {
             eprintln!("{USAGE}");
@@ -94,6 +108,106 @@ fn backup(dest: &Path) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// A licence server command (ADR-0105 §6): wrong arguments print the usage with exit 2; a
+/// refusal or failure goes to stderr with exit 1. `licence-create` prints only the key on
+/// stdout (its description goes to stderr); the others print their result on stdout.
+fn licence(args: &[&str]) -> ExitCode {
+    let command = match LicenceCommand::parse(args) {
+        Ok(command) => command,
+        Err(error) => {
+            eprintln!("error: {error}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+    match run_licence(command) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_licence(command: LicenceCommand) -> Result<(), String> {
+    let now = OffsetDateTime::now_utc();
+    // The signer's settings are read before anything is opened or written.
+    let signer = match &command {
+        LicenceCommand::SignRequest { .. } => Some(
+            config::signer_from_env()
+                .map_err(|error| format!("cannot read configuration: {error}"))?,
+        ),
+        _ => None,
+    };
+    let db = open_database_from_env()?;
+    let failed = |error: admin_cli::AdminError| error.to_string();
+    match command {
+        LicenceCommand::Create(options) => {
+            let key = admin_cli::new_licence_key().map_err(failed)?;
+            let row = admin_cli::licence_create(&db, &options, key, now).map_err(failed)?;
+            println!("{}", row.key.as_str());
+            eprintln!(
+                "created a {} key for {:?}, update until {}",
+                row.edition.code(),
+                row.store_name,
+                row.update_until
+            );
+        }
+        LicenceCommand::Show(key) => {
+            print!(
+                "{}",
+                admin_cli::licence_show(&db, &key, now).map_err(failed)?
+            );
+        }
+        LicenceCommand::Change {
+            key,
+            edition,
+            update_until,
+        } => {
+            let row =
+                admin_cli::licence_change(&db, &key, edition, update_until, now).map_err(failed)?;
+            println!(
+                "{}: edition {}, update until {}; the store gets the new licence at its next \
+                 daily check or 'Perbarui lisensi'",
+                row.key.as_str(),
+                row.edition.code(),
+                row.update_until
+            );
+        }
+        LicenceCommand::Block(key) => {
+            let (row, newly) = admin_cli::licence_block(&db, &key, now).map_err(failed)?;
+            let at = admin_cli::shown_time(row.blocked_at);
+            if newly {
+                println!(
+                    "{}: blocked at {at}; its PC gets a blocked notice at its next daily check",
+                    row.key.as_str()
+                );
+            } else {
+                println!("{}: already blocked at {at}", row.key.as_str());
+            }
+        }
+        LicenceCommand::SignRequest { code, out, force } => {
+            let (socket, public_key) = signer.ok_or("the signer's settings were not read")?;
+            let signer = SocketSigner::new(&socket);
+            let signed =
+                admin_cli::licence_sign_request(&db, &signer, &public_key, &code, &out, force, now)
+                    .map_err(failed)?;
+            println!(
+                "licence written to {}: {} act {} ({})",
+                out.display(),
+                signed.key.as_str(),
+                signed.act,
+                match (signed.decision, signed.how) {
+                    (Decision::SamePc { .. }, _) => "the same PC, nothing counted",
+                    (Decision::First, _) => "the first activation, not counted",
+                    (_, How::Support) => "a move beyond the limit, as support",
+                    _ => "a move, counted",
+                }
+            );
+        }
+    }
+    Ok(())
 }
 
 fn serve() -> ExitCode {

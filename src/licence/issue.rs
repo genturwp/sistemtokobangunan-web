@@ -7,7 +7,8 @@
 //! through here.
 
 use stb_licence::{
-    LicenceError, LicencePayload, NoticeKind, NoticePayload, Opened, PublicKeyEntry, open, seal,
+    LicenceError, LicencePayload, NoticeKind, NoticePayload, Opened, PartKind, PublicKeyEntry,
+    fingerprint_part, open, seal, validate_payload,
 };
 use time::OffsetDateTime;
 
@@ -79,6 +80,31 @@ pub fn notice_payload(
         act: act_number(act)?,
         at: utc_second(at),
     })
+}
+
+/// Whether a licence can be signed for `key` (its store name, edition and update-until): the
+/// licence [`licence_payload`] writes for it on a placeholder activation passes the crate's
+/// [`validate_payload`], the check the signer and the app make (ADR-0105 §4). So a key the
+/// owner makes is checked by the format's own rules, never a second copy of them (`store`: not
+/// blank, at most 100 characters, no control characters).
+pub fn is_signable(key: &KeyRow) -> bool {
+    let placeholder = ActivationRow {
+        act: 1,
+        key_id: key.id,
+        fp: [
+            fingerprint_part(PartKind::MachineGuid, "placeholder"),
+            String::new(),
+        ],
+        activated_at: key.created_at,
+        revoked_at: None,
+        signed_at: None,
+        how: super::How::Online,
+        counted: false,
+    };
+    licence_payload(key, &placeholder, key.created_at)
+        .ok()
+        .and_then(|payload| serde_json::to_vec(&payload).ok())
+        .is_some_and(|bytes| validate_payload(&bytes).is_ok())
 }
 
 /// Builds, signs, verifies and seals the licence for `activation` of `key` (see

@@ -70,11 +70,7 @@ impl Config {
         if !is_plain_email(&contact_email) {
             return Err(ConfigError::Invalid("STB_CONTACT_EMAIL"));
         }
-        let signer_socket = PathBuf::from(required("STB_SIGNER_SOCKET")?);
-        let licence_public_key = base32::decode(&required("STB_LICENCE_PUBLIC_KEY")?)
-            .ok()
-            .and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok())
-            .ok_or(ConfigError::Invalid("STB_LICENCE_PUBLIC_KEY"))?;
+        let (signer_socket, licence_public_key) = signer_from_vars(&get)?;
 
         Ok(Config {
             bind,
@@ -105,6 +101,25 @@ pub fn database_path_from_vars(
 /// Reads `STB_DATABASE_PATH` from the process environment (see [`database_path_from_vars`]).
 pub fn database_path_from_env() -> Result<PathBuf, ConfigError> {
     database_path_from_vars(|name| std::env::var(name).ok())
+}
+
+/// Reads `STB_SIGNER_SOCKET` and `STB_LICENCE_PUBLIC_KEY` through `get`, with the rules of
+/// [`Config::from_vars`]. Used by `serve` and by `licence-sign-request`, which needs no other
+/// setting beside the database.
+pub fn signer_from_vars(
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<(PathBuf, [u8; 32]), ConfigError> {
+    let signer_socket = PathBuf::from(required(&get, "STB_SIGNER_SOCKET")?);
+    let licence_public_key = base32::decode(&required(&get, "STB_LICENCE_PUBLIC_KEY")?)
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok())
+        .ok_or(ConfigError::Invalid("STB_LICENCE_PUBLIC_KEY"))?;
+    Ok((signer_socket, licence_public_key))
+}
+
+/// Reads the signer's settings from the process environment (see [`signer_from_vars`]).
+pub fn signer_from_env() -> Result<(PathBuf, [u8; 32]), ConfigError> {
+    signer_from_vars(|name| std::env::var(name).ok())
 }
 
 /// True when `number` is `62` followed by 8 to 13 ASCII digits, as `https://wa.me/<number>`
