@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 description = "Website and licence service for SistemTokoBangunan"
+# Two binaries: `cargo run -- …` runs the website's (ruling Z26); the signer is
+# `cargo run --bin stb-signer -- …`.
+default-run = "stb-web"
 
 [lib]
 name = "stb_web"
@@ -13,13 +16,28 @@ path = "src/lib.rs"
 name = "stb-web"
 path = "src/main.rs"
 
+# The only process that reads the licence private key (ADR-0004, ADR-0105 §4).
+[[bin]]
+name = "stb-signer"
+path = "src/bin/stb-signer.rs"
+
 [dependencies]
 askama = "0.16.1"
 axum = "0.8.9"
+# Licence keys from the operating system's random source (ADR-0105 §8).
+getrandom = "0.4.3"
 rusqlite = { version = "0.41.1", features = ["bundled", "backup"] }
 serde = { version = "1.0.229", features = ["derive"] }
+# The signer's one-line JSON protocol (plan 27 ruling Z14; already in the build through the
+# licence crate and axum).
+serde_json = "1.0.154"
+# SHA-256 of each signed payload in the signer's log (ruling Z14; already in the build through
+# the licence crate).
+sha2 = "0.11.1"
+# The licence formats, shared with the app: keys, fingerprint parts, signed licences (ADR-0101 §1).
+stb-licence = { path = "../app/crates/licence" }
 thiserror = "2.0.21"
-time = { version = "0.3.55", features = ["formatting"] }
+time = { version = "0.3.55", features = ["formatting", "parsing", "macros"] }
 tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "signal"] }
 tower-http = { version = "0.7.1", features = ["fs"] }
 tracing = "0.1.44"
@@ -27,4 +45,6 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [dev-dependencies]
 http-body-util = "0.1.5"
+# Temporary databases and sockets in tests (plan 27 ruling Z14).
+tempfile = "3.27.0"
 tower = { version = "0.5.3", features = ["util"] }

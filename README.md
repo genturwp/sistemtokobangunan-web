@@ -1,18 +1,53 @@
 # stb-web
 
 The website for **SistemTokoBangunan** (sistemtokobangunan.com): server-rendered pages served by
-one Rust binary built on axum and tokio, with SQLite storage. See RFC-0001, ADR-0003 and ADR-0009
-in the SistemTokoBangunan wiki.
+one Rust binary built on axum and tokio, with SQLite storage, and the licence service: the
+licence API in `stb-web` and the licence signer `stb-signer`, a second binary and the only
+process that reads the licence private key. See RFC-0001, RFC-0006, ADR-0003, ADR-0004, ADR-0009
+and ADR-0105 in the SistemTokoBangunan wiki. Deployment: `deploy/README.md`.
+
+## Build
+
+The licence formats come from the app repository's `crates/licence`, taken by path
+(`../app/crates/licence`, ADR-0101 §1), so **the app repository must be checked out beside this
+one** as `../app`. `--locked` does not pin a path dependency: a build compiles whatever `../app`
+has checked out. For a release build `../app` is on `main` at the merged licence crate
+(`3269b43` or later) with nothing changed (`git -C ../app status --porcelain` prints nothing),
+and `git -C ../app rev-parse HEAD` goes in the deploy log; a build on the server needs both
+repositories side by side there. See `deploy/README.md` step 1.
+
+`cargo run -- …` runs `stb-web` (the default binary); the signer is
+`cargo run --bin stb-signer -- …`.
 
 ## Run
+
+The licence API signs through a running signer. For a local run, first start one with a
+throw-away key, never the production seed, and keep its files **outside the repository**, so a
+`git add -A` can never pick up a seed (`.gitignore` also lists `licence-key`, `dev-licence-key`
+and `*.log` as a second guard):
+
+```sh
+DEVKEYS=$(mktemp -d)        # under $TMPDIR: outside every repo, not backed up or synced
+echo "$DEVKEYS"             # the other terminal sets DEVKEYS to this
+cargo run --bin stb-signer -- keygen "$DEVKEYS/dev-licence-key"        # prints the public key
+cargo run --bin stb-signer -- serve --key "$DEVKEYS/dev-licence-key" \
+  --socket "$DEVKEYS/stb-signer.sock" --log "$DEVKEYS/signatures.log"
+```
+
+Then, in another terminal:
 
 ```sh
 STB_DATABASE_PATH=./dev.db \
 STB_BASE_URL=http://127.0.0.1:8080 \
 STB_WHATSAPP_NUMBER=6281234567890 \
 STB_CONTACT_EMAIL=halo@example.com \
+STB_SIGNER_SOCKET="$DEVKEYS/stb-signer.sock" \
+STB_LICENCE_PUBLIC_KEY=<the public key printed by keygen> \
 cargo run -- serve
 ```
+
+Delete the folder when done (`rm -r "$DEVKEYS"`). On macOS a socket path must stay under about
+100 bytes; if `$TMPDIR` makes it longer, use `mktemp -d /tmp/stb.XXXXXX`.
 
 Then open <http://127.0.0.1:8080/healthz>, which answers `ok`.
 
@@ -24,7 +59,9 @@ Then open <http://127.0.0.1:8080/healthz>, which answers `ok`.
 | `STB_BASE_URL` | yes | Public base URL of the site, e.g. `https://sistemtokobangunan.com`. A trailing `/` is removed. |
 | `STB_WHATSAPP_NUMBER` | yes | The store owner's WhatsApp number used in contact links, e.g. `6281234567890`. |
 | `STB_CONTACT_EMAIL` | yes | The site's public contact email, shown as a `mailto:` link next to WhatsApp, e.g. `halo@example.com`. One `@`, a `.` in the domain, no spaces, at most 254 characters. |
-| `STB_BIND` | no | Address and port to listen on. Default `127.0.0.1:8080`. |
+| `STB_SIGNER_SOCKET` | yes | The Unix socket `stb-signer` listens on, e.g. `/run/stb-signer/stb-signer.sock`. |
+| `STB_LICENCE_PUBLIC_KEY` | yes | The licence public key of `kid` 1 in base32, as `stb-signer keygen` printed it; every signature is checked with it. |
+| `STB_BIND` | no | Address and port to listen on. Default `127.0.0.1:8080`. Keep it on loopback: the licence API's rate limit trusts the `X-Forwarded-For` entry Caddy adds. |
 | `RUST_LOG` | no | Log filter for `tracing-subscriber`. Default `info`. |
 
 ## Owner commands
@@ -42,6 +79,44 @@ The CSV holds every waitlist sign-up, oldest first. Values starting with `=`, `+
 carriage return (including WhatsApp numbers, `'+628…`) get a leading `'` so a spreadsheet does not run them as
 formulas. The backup is a consistent copy made with SQLite's online backup API, safe while the
 server runs.
+
+## Licence commands
+
+The licence server commands (ADR-0105 §6) need `STB_DATABASE_PATH` (an existing database);
+`licence-sign-request` also needs `STB_SIGNER_SOCKET` and `STB_LICENCE_PUBLIC_KEY` and a running
+signer; `licence-open` needs only `STB_LICENCE_PUBLIC_KEY`. Wrong arguments print the usage
+with exit 2; a refusal prints `error: …` on stderr with exit 1.
+
+```sh
+stb-web licence-create --edition <lite|standard|pro> --store <name> [--buyer <name>] [--whatsapp <no>] [--update-until YYYY-MM-DD]
+stb-web licence-show <key>
+stb-web licence-change <key> [--edition <lite|standard|pro>] [--update-until YYYY-MM-DD]
+stb-web licence-block <key>
+stb-web licence-sign-request <code> <out.lic> [--force]
+stb-web licence-open <file>
+```
+
+- `licence-create` makes a random key and prints only the key on stdout; update-until defaults
+  to 12 months after today (Jakarta). The store name must be one the licence can carry (1 to
+  100 characters, no control characters); the WhatsApp number is stored as `+628…`.
+- `licence-show` prints the key, its activations and its counted moves in the last 365 days
+  (never the WhatsApp number).
+- `licence-change` changes the edition and/or update-until and sets `changed_at`, so the store's
+  next daily check brings a new licence; `licence-block` blocks the key (a refund).
+- `licence-sign-request` records the activation of a request code (`request_code`; with
+  `--force`, a move beyond the limit is recorded as `support`), signs the licence through the
+  signer and writes it to `<out.lic>`, which must not exist yet.
+- `licence-open` needs only `STB_LICENCE_PUBLIC_KEY`: it opens a licence or notice text from a
+  file with the crate's `open`, as the app does, and prints its fields or why it does not open.
+- A `--update-until` before today (Jakarta) prints a warning on stderr; the command proceeds.
+
+## The signer
+
+```sh
+stb-signer keygen <seed-file>        # on the owner's laptop, into a mktemp -d folder outside
+                                     # every repo: writes the seed (0600), prints the public key
+stb-signer serve --key <file> --socket <path> --log <file> [--kid <n>]
+```
 
 ## Checks
 

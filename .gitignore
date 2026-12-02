@@ -3,3 +3,7 @@ target/
 *.db-wal
 *.db-shm
 .env
+# Licence seeds and signer logs never enter the repo (ADR-0004; plan 27 ruling Z25).
+licence-key
+dev-licence-key
+*.log

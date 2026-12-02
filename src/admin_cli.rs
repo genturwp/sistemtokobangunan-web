@@ -1,15 +1,31 @@
 //! The owner's command-line tools: `stb-web waitlist-export <file.csv>` and
-//! `stb-web backup <dest.db>` (website plan 1, Task 5; RFC-0001).
+//! `stb-web backup <dest.db>` (website plan 1, Task 5; RFC-0001), and the licence server
+//! commands `licence-create`, `licence-show`, `licence-change`, `licence-block`,
+//! `licence-sign-request` (ADR-0105 §6; RFC-0006 *The website*; plan 27 Task 7) and
+//! `licence-open`, which checks a licence or notice text with the public key (ruling Z25).
 //!
-//! Nothing here prints or logs lead data: callers report only counts and file paths.
+//! Nothing here prints or logs lead data: callers report only counts and file paths. The
+//! licence commands show a key's store and buyer to the operator who asked for that key, never
+//! its WhatsApp number, and never log anything about it.
 
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
-use rusqlite::Connection;
 use rusqlite::backup::{Backup, StepResult};
+use rusqlite::{Connection, TransactionBehavior};
+use stb_licence::{LicenceEdition, LicenceError, LicenceKey, Opened, PublicKeyEntry, RequestCode};
+use time::format_description::BorrowedFormatItem;
+use time::format_description::well_known::Rfc3339;
+use time::macros::{format_description, offset};
+use time::{Date, Month, OffsetDateTime};
 
 use crate::db::Db;
+use crate::licence::issue::{self, IssueError};
+use crate::licence::rules::{self, Decision, MOVES_PER_YEAR};
+use crate::licence::{ActivationRow, How, KeyRow, NewKey, repo};
+use crate::phone;
+use crate::signer::{DEFAULT_KID, Signer};
 
 /// Why an owner command failed.
 #[derive(Debug, thiserror::Error)]
@@ -30,6 +46,58 @@ pub enum AdminError {
     },
     #[error("sqlite: {0}")]
     Sqlite(#[from] rusqlite::Error),
+    #[error("the operating system gave no random bytes: {0}")]
+    Random(#[source] getrandom::Error),
+    #[error(
+        "the store name must be 1 to 100 characters with no line breaks, tabs or other control \
+         characters (the licence carries it)"
+    )]
+    StoreName,
+    #[error("--whatsapp is not an Indonesian mobile number")]
+    Whatsapp,
+    #[error("no licence key {0} is stored")]
+    UnknownKey(String),
+    #[error("the key {0} is blocked; nothing is signed for it")]
+    Blocked(String),
+    #[error("not a request code: {0}")]
+    RequestCode(#[source] LicenceError),
+    #[error(
+        "unreadable: the request code carries neither part of the PC's fingerprint, so the PC \
+         cannot be recognised; nothing is recorded"
+    )]
+    UnreadablePc,
+    #[error(
+        "limit reached: {moves} counted moves in the last 365 days (at most {MOVES_PER_YEAR}); \
+         nothing is recorded. Add --force to go beyond the limit as support"
+    )]
+    LimitReached { moves: u32 },
+    #[error(
+        "activation {act} is recorded but its licence could not be signed: {source}. Run the \
+         same command again once the signer answers: it signs the same activation and counts \
+         nothing more"
+    )]
+    Sign {
+        act: i64,
+        #[source]
+        source: IssueError,
+    },
+    #[error(
+        "activation {act} is recorded and its licence signed, but {path} could not be written: \
+         {source}. Run the same command again (with a new file name if needed): it signs the \
+         same activation and counts nothing more"
+    )]
+    NotWritten {
+        act: i64,
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+    #[error("{path} does not open with STB_LICENCE_PUBLIC_KEY: {source}")]
+    NotOpened {
+        path: PathBuf,
+        #[source]
+        source: LicenceError,
+    },
 }
 
 /// Byte-order mark written first, so Excel reads the file as UTF-8.
@@ -157,6 +225,551 @@ pub fn backup(db: &Db, dest: &Path) -> Result<(), AdminError> {
         let _ = std::fs::remove_file(dest);
         AdminError::from(error)
     })
+}
+
+// ---- Licence server commands (ADR-0105 §6) ---------------------------------------------------
+
+/// How a date is typed and shown: `YYYY-MM-DD`.
+const DAY: &[BorrowedFormatItem<'static>] = format_description!("[year]-[month]-[day]");
+
+/// What `licence-create` is given.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyOptions {
+    /// `--edition lite|standard|pro`.
+    pub edition: LicenceEdition,
+    /// `--store <name>`: the name the licence carries.
+    pub store: String,
+    /// `--buyer <name>`.
+    pub buyer: Option<String>,
+    /// `--whatsapp <number>`, as typed; stored normalised to `+628…`.
+    pub whatsapp: Option<String>,
+    /// `--update-until YYYY-MM-DD`; [`default_update_until`] when absent.
+    pub update_until: Option<Date>,
+}
+
+/// A licence server command and its arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LicenceCommand {
+    /// `licence-create --edition <e> --store <name> [--buyer <name>] [--whatsapp <no>]
+    /// [--update-until YYYY-MM-DD]`.
+    Create(KeyOptions),
+    /// `licence-show <key>`.
+    Show(LicenceKey),
+    /// `licence-change <key> [--edition <e>] [--update-until YYYY-MM-DD]`, at least one.
+    Change {
+        key: LicenceKey,
+        edition: Option<LicenceEdition>,
+        update_until: Option<Date>,
+    },
+    /// `licence-block <key>`.
+    Block(LicenceKey),
+    /// `licence-sign-request <code> <out.lic> [--force]`.
+    SignRequest {
+        code: String,
+        out: PathBuf,
+        force: bool,
+    },
+    /// `licence-open <file>`.
+    Open(PathBuf),
+}
+
+impl LicenceCommand {
+    /// Reads a licence command: `args[0]` is its name. Options come after the positional
+    /// arguments, each at most once, in any order. A key is read as a store may type it (any
+    /// case, dashes optional). The request code is read later, by [`licence_sign_request`].
+    /// Anything else is an error naming it.
+    pub fn parse(args: &[&str]) -> Result<LicenceCommand, String> {
+        match args {
+            ["licence-create", options @ ..] => {
+                let mut flags = Flags::parse(
+                    options,
+                    &[
+                        "--edition",
+                        "--store",
+                        "--buyer",
+                        "--whatsapp",
+                        "--update-until",
+                    ],
+                )?;
+                Ok(LicenceCommand::Create(KeyOptions {
+                    edition: edition(&flags.required("--edition")?)?,
+                    store: flags.required("--store")?,
+                    buyer: flags.take("--buyer"),
+                    whatsapp: flags.take("--whatsapp"),
+                    update_until: flags.take("--update-until").map(|t| day(&t)).transpose()?,
+                }))
+            }
+            ["licence-show", key] => Ok(LicenceCommand::Show(licence_key(key)?)),
+            ["licence-change", key, options @ ..] => {
+                let key = licence_key(key)?;
+                let mut flags = Flags::parse(options, &["--edition", "--update-until"])?;
+                let edition = flags.take("--edition").map(|t| edition(&t)).transpose()?;
+                let update_until = flags.take("--update-until").map(|t| day(&t)).transpose()?;
+                if edition.is_none() && update_until.is_none() {
+                    return Err("give --edition or --update-until (or both)".into());
+                }
+                Ok(LicenceCommand::Change {
+                    key,
+                    edition,
+                    update_until,
+                })
+            }
+            ["licence-block", key] => Ok(LicenceCommand::Block(licence_key(key)?)),
+            ["licence-open", file] => Ok(LicenceCommand::Open(PathBuf::from(file))),
+            ["licence-sign-request", code, out, rest @ ..] => {
+                let force = match rest {
+                    [] => false,
+                    ["--force"] => true,
+                    _ => return Err(format!("unexpected arguments: {}", rest.join(" "))),
+                };
+                Ok(LicenceCommand::SignRequest {
+                    code: (*code).to_owned(),
+                    out: PathBuf::from(out),
+                    force,
+                })
+            }
+            [name, ..] => Err(format!("wrong arguments for {name}")),
+            [] => Err("no command".into()),
+        }
+    }
+}
+
+/// `--flag value` pairs, each flag one of the allowed ones, at most once.
+struct Flags(Vec<(String, String)>);
+
+impl Flags {
+    fn parse(args: &[&str], allowed: &[&str]) -> Result<Flags, String> {
+        let mut flags: Vec<(String, String)> = Vec::new();
+        let mut rest = args.iter();
+        while let Some(&flag) = rest.next() {
+            if !allowed.contains(&flag) {
+                return Err(format!("unknown option {flag}"));
+            }
+            let value = rest.next().ok_or_else(|| format!("{flag} needs a value"))?;
+            if flags.iter().any(|(name, _)| name == flag) {
+                return Err(format!("{flag} given twice"));
+            }
+            flags.push((flag.to_owned(), (*value).to_owned()));
+        }
+        Ok(Flags(flags))
+    }
+
+    fn take(&mut self, flag: &str) -> Option<String> {
+        let at = self.0.iter().position(|(name, _)| name == flag)?;
+        Some(self.0.swap_remove(at).1)
+    }
+
+    fn required(&mut self, flag: &str) -> Result<String, String> {
+        self.take(flag).ok_or_else(|| format!("{flag} is required"))
+    }
+}
+
+fn licence_key(text: &str) -> Result<LicenceKey, String> {
+    LicenceKey::parse(text).map_err(|error| format!("not a licence key: {text} ({error})"))
+}
+
+fn edition(text: &str) -> Result<LicenceEdition, String> {
+    repo::edition_of(&text.to_ascii_lowercase())
+        .ok_or_else(|| format!("--edition must be lite, standard or pro, not {text}"))
+}
+
+fn day(text: &str) -> Result<Date, String> {
+    Date::parse(text, DAY).map_err(|_| format!("not a YYYY-MM-DD date: {text}"))
+}
+
+/// A new licence key from 12 bytes of the operating system's random source (ADR-0105 §8).
+pub fn new_licence_key() -> Result<LicenceKey, AdminError> {
+    let mut bytes = [0u8; 12];
+    getrandom::fill(&mut bytes).map_err(AdminError::Random)?;
+    Ok(LicenceKey::from_random(bytes))
+}
+
+/// The default update-until of a new key: twelve months after today in Jakarta (WIB, UTC+7),
+/// the day the owner sells it (BRD §9.2, `brd-sistemtokobangunan-1.0.md:170`; ADR-0105 §6).
+/// A 29 February gives 28 February of the next year.
+pub fn default_update_until(now: OffsetDateTime) -> Date {
+    let today = now.to_offset(offset!(+7)).date();
+    let year = today.year() + 1;
+    Date::from_calendar_date(year, today.month(), today.day())
+        .or_else(|_| Date::from_calendar_date(year, Month::February, 28))
+        .unwrap_or(today)
+}
+
+/// The warning for an update-until before today in Jakarta (a typo in the year, most likely);
+/// the command still proceeds (ruling Z25). `None` for today or later.
+pub fn past_update_until_warning(update_until: Date, now: OffsetDateTime) -> Option<String> {
+    let today = now.to_offset(offset!(+7)).date();
+    (update_until < today).then(|| {
+        format!(
+            "warning: update-until {} is before today ({}); the licence runs no release made \
+             after it",
+            shown_day(update_until),
+            shown_day(today)
+        )
+    })
+}
+
+/// `licence-create`: stores `key` with `options` at `now` and returns the row. The store name
+/// and buyer are trimmed (a blank buyer is none); the WhatsApp number is normalised to
+/// `+628…`. A store name the licence could not carry is refused before anything is written
+/// ([`issue::is_signable`]).
+pub fn licence_create(
+    db: &Db,
+    options: &KeyOptions,
+    key: LicenceKey,
+    now: OffsetDateTime,
+) -> Result<KeyRow, AdminError> {
+    let now = issue::utc_second(now);
+    let whatsapp = options
+        .whatsapp
+        .as_deref()
+        .map(phone::normalize_id_mobile)
+        .transpose()
+        .map_err(|_| AdminError::Whatsapp)?;
+    let new = NewKey {
+        key,
+        buyer_name: options
+            .buyer
+            .as_deref()
+            .map(str::trim)
+            .filter(|buyer| !buyer.is_empty())
+            .map(str::to_owned),
+        whatsapp,
+        store_name: options.store.trim().to_owned(),
+        edition: options.edition,
+        update_until: options
+            .update_until
+            .unwrap_or_else(|| default_update_until(now)),
+        note: None,
+    };
+    let row = KeyRow {
+        id: 0,
+        key: new.key.clone(),
+        buyer_name: new.buyer_name.clone(),
+        whatsapp: new.whatsapp.clone(),
+        store_name: new.store_name.clone(),
+        edition: new.edition,
+        update_until: new.update_until,
+        created_at: now,
+        changed_at: None,
+        blocked_at: None,
+        note: None,
+    };
+    if !issue::is_signable(&row) {
+        return Err(AdminError::StoreName);
+    }
+    let id = repo::create_key(&db.lock_blocking(), &new, now)?;
+    Ok(KeyRow { id, ..row })
+}
+
+/// `licence-show`: the key, its activations (oldest first) and its counted moves in the last
+/// 365 days at `now`, as text for the operator. Times are UTC. Never the WhatsApp number.
+pub fn licence_show(db: &Db, key: &LicenceKey, now: OffsetDateTime) -> Result<String, AdminError> {
+    let mut conn = db.lock_blocking();
+    // One read transaction: the key, its activations and the count are one snapshot.
+    let tx = conn.transaction()?;
+    let row = find(&tx, key)?;
+    let activations = repo::activations_of(&tx, row.id)?;
+    let moves = repo::counted_moves_since(&tx, row.id, now - rules::MOVE_WINDOW)?;
+    drop(tx);
+
+    let mut text = String::new();
+    let mut line = |label: &str, value: &str| text.push_str(&format!("{label:<14}{value}\n"));
+    line("key", row.key.as_str());
+    line("store", &row.store_name);
+    line("buyer", row.buyer_name.as_deref().unwrap_or("-"));
+    line("edition", row.edition.code());
+    line("update until", &shown_day(row.update_until));
+    line("created", &shown_time(Some(row.created_at)));
+    line("changed", &shown_time(row.changed_at));
+    let blocked = row
+        .blocked_at
+        .map_or_else(|| "no".to_owned(), |at| shown_time(Some(at)));
+    line("blocked", &blocked);
+    text.push_str(&format!(
+        "counted moves in the last 365 days: {moves} of {MOVES_PER_YEAR}\n"
+    ));
+    if activations.is_empty() {
+        text.push_str("activations: none\n");
+    } else {
+        text.push_str("activations (times in UTC):\n");
+        for activation in &activations {
+            text.push_str(&activation_line(activation));
+        }
+    }
+    Ok(text)
+}
+
+/// One activation for [`licence_show`].
+fn activation_line(activation: &ActivationRow) -> String {
+    let part = |part: &str| if part.is_empty() { "-" } else { part }.to_owned();
+    let state = match activation.revoked_at {
+        Some(at) => format!("revoked {}", shown_time(Some(at))),
+        None => "active".to_owned(),
+    };
+    format!(
+        "  act {:<6} {:<12} {:<11} activated {}  signed {}  {state}  parts {} {}\n",
+        activation.act,
+        activation.how.code(),
+        if activation.counted {
+            "counted"
+        } else {
+            "not counted"
+        },
+        shown_time(Some(activation.activated_at)),
+        shown_time(activation.signed_at),
+        part(&activation.fp[0]),
+        part(&activation.fp[1]),
+    )
+}
+
+fn shown_day(date: Date) -> String {
+    date.format(DAY).unwrap_or_else(|_| date.to_string())
+}
+
+/// A stored time as `licence-show` shows it: RFC 3339 in UTC to the second, `-` for none.
+pub fn shown_time(at: Option<OffsetDateTime>) -> String {
+    at.map_or_else(
+        || "-".to_owned(),
+        |at| {
+            issue::utc_second(at)
+                .format(&Rfc3339)
+                .unwrap_or_else(|_| at.to_string())
+        },
+    )
+}
+
+/// The key `key`, or [`AdminError::UnknownKey`].
+fn find(conn: &Connection, key: &LicenceKey) -> Result<KeyRow, AdminError> {
+    repo::find_key(conn, key)?.ok_or_else(|| AdminError::UnknownKey(key.as_str().to_owned()))
+}
+
+/// `licence-change`: sets the key's edition and/or update-until and `changed_at` at `now`
+/// ([`repo::change_key`], which refuses an empty change), so the store's next daily check or
+/// 'Perbarui lisensi' brings a newly signed licence (ADR-0104). Returns the key as stored.
+pub fn licence_change(
+    db: &Db,
+    key: &LicenceKey,
+    edition: Option<LicenceEdition>,
+    update_until: Option<Date>,
+    now: OffsetDateTime,
+) -> Result<KeyRow, AdminError> {
+    let mut conn = db.lock_blocking();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let row = find(&tx, key)?;
+    repo::change_key(&tx, row.id, edition, update_until, issue::utc_second(now))?;
+    let row = find(&tx, key)?;
+    tx.commit()?;
+    Ok(row)
+}
+
+/// `licence-block`: blocks the key at `now` (a refund): the API refuses it from then on and its
+/// PC gets a blocked notice at its next daily check. Returns the key as stored and whether it
+/// was blocked now (`false`: it already was, and keeps its first time).
+pub fn licence_block(
+    db: &Db,
+    key: &LicenceKey,
+    now: OffsetDateTime,
+) -> Result<(KeyRow, bool), AdminError> {
+    let mut conn = db.lock_blocking();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let row = find(&tx, key)?;
+    if row.blocked_at.is_some() {
+        return Ok((row, false));
+    }
+    repo::block_key(&tx, row.id, issue::utc_second(now))?;
+    let row = find(&tx, key)?;
+    tx.commit()?;
+    Ok((row, true))
+}
+
+/// What `licence-sign-request` did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignedRequest {
+    pub key: LicenceKey,
+    /// The activation the licence is for.
+    pub act: i64,
+    /// The rule that applied.
+    pub decision: Decision,
+    /// How the activation is recorded: `request_code`, `support` for a move beyond the limit,
+    /// or (for the same PC) as it was first recorded.
+    pub how: How,
+}
+
+/// `licence-sign-request`: signs a store's request code into the licence file `out` (FR-M19-04,
+/// ADR-0105 §3 and §6).
+///
+/// The code is read with [`RequestCode::parse`]; a code with neither part is refused
+/// ([`AdminError::UnreadablePc`]). `out` is created first, mode 0600, and never over an existing
+/// file. Then one `Immediate` transaction: the key (unknown or blocked is refused, `force` or
+/// not) and [`repo::activate`] with `how = request_code`; a move refused for the limit is, with
+/// `force`, run again beyond it with `how = support` (so `support` marks exactly the moves the
+/// limit would have refused). A refusal writes nothing. After the commit the licence is signed
+/// through `signer`, checked with `public_key` ([`issue::signed_licence`]) and written to `out`.
+/// On any failure `out` is removed; a signing failure after the commit leaves the activation
+/// recorded, and running the command again signs it as the same PC, counting nothing more.
+pub fn licence_sign_request(
+    db: &Db,
+    signer: &dyn Signer,
+    public_key: &[u8; 32],
+    code: &str,
+    out: &Path,
+    force: bool,
+    now: OffsetDateTime,
+) -> Result<SignedRequest, AdminError> {
+    let now = issue::utc_second(now);
+    let (key, fp) = RequestCode::parse(code).map_err(AdminError::RequestCode)?;
+    if fp.iter().all(String::is_empty) {
+        return Err(AdminError::UnreadablePc);
+    }
+    // `create_new` reserves the name atomically, like `backup`.
+    let file = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(out)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+            return Err(AdminError::DestinationExists(out.to_path_buf()));
+        }
+        Err(source) => {
+            return Err(AdminError::Io {
+                path: out.to_path_buf(),
+                source,
+            });
+        }
+    };
+    let result = sign_request_into(db, signer, public_key, &key, &fp, file, out, force, now);
+    if result.is_err() {
+        let _ = std::fs::remove_file(out);
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_request_into(
+    db: &Db,
+    signer: &dyn Signer,
+    public_key: &[u8; 32],
+    key: &LicenceKey,
+    fp: &[String; 2],
+    mut file: std::fs::File,
+    out: &Path,
+    force: bool,
+    now: OffsetDateTime,
+) -> Result<SignedRequest, AdminError> {
+    let (row, activation, decision) = {
+        let mut conn = db.lock_blocking();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let row = find(&tx, key)?;
+        if row.blocked_at.is_some() {
+            return Err(AdminError::Blocked(key.as_str().to_owned()));
+        }
+        let mut activated = repo::activate(&tx, row.id, fp, How::RequestCode, false, now)?;
+        if activated.decision == Decision::LimitReached && force {
+            activated = repo::activate(&tx, row.id, fp, How::Support, true, now)?;
+        }
+        let act = match (activated.decision, activated.act) {
+            (_, Some(act)) => act,
+            (Decision::LimitReached, None) => {
+                let moves = repo::counted_moves_since(&tx, row.id, now - rules::MOVE_WINDOW)?;
+                return Err(AdminError::LimitReached { moves });
+            }
+            (Decision::UnreadablePc, None) => return Err(AdminError::UnreadablePc),
+            // `activate` gives an `act` for every other decision.
+            (_, None) => return Err(rusqlite::Error::QueryReturnedNoRows.into()),
+        };
+        let activation =
+            repo::find_activation(&tx, act)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        tx.commit()?;
+        (row, activation, activated.decision)
+    };
+    let text =
+        issue::signed_licence(signer, public_key, &row, &activation, now).map_err(|source| {
+            AdminError::Sign {
+                act: activation.act,
+                source,
+            }
+        })?;
+    // Committed and signed: a failure from here on must say so (ruling Z25).
+    let not_written = |source| AdminError::NotWritten {
+        act: activation.act,
+        path: out.to_path_buf(),
+        source,
+    };
+    file.write_all(format!("{text}\n").as_bytes())
+        .map_err(not_written)?;
+    file.sync_all().map_err(not_written)?;
+    Ok(SignedRequest {
+        key: row.key,
+        act: activation.act,
+        decision,
+        how: activation.how,
+    })
+}
+
+/// The largest file `licence-open` reads; a licence text is under 2 KiB.
+const MAX_SEALED: u64 = 64 * 1024;
+
+/// `licence-open`: reads the licence or notice text in `file`, opens it with the crate's
+/// [`stb_licence::open`] and `public_key` as `kid` 1 (the app's own check), and gives its fields
+/// as text. A file over 64 KiB is refused as damaged.
+pub fn licence_open(file: &Path, public_key: &[u8; 32]) -> Result<String, AdminError> {
+    let io_error = |source| AdminError::Io {
+        path: file.to_path_buf(),
+        source,
+    };
+    let mut text = String::new();
+    std::fs::File::open(file)
+        .map_err(io_error)?
+        .take(MAX_SEALED + 1)
+        .read_to_string(&mut text)
+        .map_err(io_error)?;
+    let not_opened = |source| AdminError::NotOpened {
+        path: file.to_path_buf(),
+        source,
+    };
+    if text.len() as u64 > MAX_SEALED {
+        return Err(not_opened(LicenceError::Damaged));
+    }
+    let keys = [PublicKeyEntry {
+        kid: DEFAULT_KID,
+        key: *public_key,
+    }];
+    let opened = stb_licence::open(&text, &keys).map_err(not_opened)?;
+    let mut shown = String::new();
+    let mut line = |label: &str, value: &str| shown.push_str(&format!("{label:<14}{value}\n"));
+    match opened {
+        Opened::Licence(licence) => {
+            let part = |part: &str| if part.is_empty() { "-" } else { part }.to_owned();
+            line("kind", "licence");
+            line("key", &licence.key);
+            line("store", &licence.store);
+            line("edition", licence.edition.code());
+            line("flags", &licence.flags.join(" "));
+            line("max users", &licence.max_users.to_string());
+            line("devices", &licence.devices.to_string());
+            line("issued", &shown_time(Some(licence.issued)));
+            line("update until", &shown_day(licence.update_until));
+            line("act", &licence.act.to_string());
+            line(
+                "parts",
+                &format!("{} {}", part(&licence.fp[0]), part(&licence.fp[1])),
+            );
+        }
+        Opened::Notice(notice) => {
+            let kind = match notice.kind {
+                stb_licence::NoticeKind::Moved => "notice moved",
+                stb_licence::NoticeKind::Blocked => "notice blocked",
+            };
+            line("kind", kind);
+            line("key", &notice.key);
+            line("act", &notice.act.to_string());
+            line("at", &shown_time(Some(notice.at)));
+        }
+    }
+    Ok(shown)
 }
 
 #[cfg(test)]
@@ -344,7 +957,7 @@ mod tests {
             .lock_blocking()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 1);
+        assert_eq!(version, 2);
     }
 
     #[test]
@@ -456,7 +1069,7 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!((version, rows), (1, 1));
+        assert_eq!((version, rows), (2, 1));
     }
 
     #[test]

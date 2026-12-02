@@ -3,6 +3,8 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use stb_licence::base32;
+
 /// Settings of a running `stb-web` process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -16,6 +18,11 @@ pub struct Config {
     pub whatsapp_number: String,
     /// The site's public contact email for `mailto:` links (`STB_CONTACT_EMAIL`).
     pub contact_email: String,
+    /// The Unix socket `stb-signer` listens on (`STB_SIGNER_SOCKET`; ADR-0105 §4).
+    pub signer_socket: PathBuf,
+    /// The Ed25519 public key of `kid` 1 (`STB_LICENCE_PUBLIC_KEY`, base32): every signature the
+    /// signer returns is checked with it before it is answered (plan 27 ruling Z21).
+    pub licence_public_key: [u8; 32],
 }
 
 /// Why the configuration could not be read. Each variant names the variable.
@@ -39,6 +46,10 @@ impl Config {
     /// invalid. The WhatsApp number must be the digits of a `wa.me` link: `62` then 8 to 13
     /// digits, with no `+`, spaces or dashes; anything else is invalid. The contact email is
     /// trimmed and must then pass [`is_plain_email`]; anything else is invalid.
+    ///
+    /// `STB_SIGNER_SOCKET` and `STB_LICENCE_PUBLIC_KEY` are required too. The public key is
+    /// Crockford base32 (as `stb-signer keygen` prints it) of exactly 32 bytes; anything else is
+    /// invalid.
     pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Config, ConfigError> {
         let required = |name: &'static str| required(&get, name);
 
@@ -59,6 +70,7 @@ impl Config {
         if !is_plain_email(&contact_email) {
             return Err(ConfigError::Invalid("STB_CONTACT_EMAIL"));
         }
+        let (signer_socket, licence_public_key) = signer_from_vars(&get)?;
 
         Ok(Config {
             bind,
@@ -66,6 +78,8 @@ impl Config {
             base_url,
             whatsapp_number,
             contact_email,
+            signer_socket,
+            licence_public_key,
         })
     }
 
@@ -87,6 +101,37 @@ pub fn database_path_from_vars(
 /// Reads `STB_DATABASE_PATH` from the process environment (see [`database_path_from_vars`]).
 pub fn database_path_from_env() -> Result<PathBuf, ConfigError> {
     database_path_from_vars(|name| std::env::var(name).ok())
+}
+
+/// Reads `STB_SIGNER_SOCKET` and `STB_LICENCE_PUBLIC_KEY` through `get`, with the rules of
+/// [`Config::from_vars`]. Used by `serve` and by `licence-sign-request`, which needs no other
+/// setting beside the database.
+pub fn signer_from_vars(
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<(PathBuf, [u8; 32]), ConfigError> {
+    let signer_socket = PathBuf::from(required(&get, "STB_SIGNER_SOCKET")?);
+    Ok((signer_socket, licence_public_key_from_vars(&get)?))
+}
+
+/// Reads `STB_LICENCE_PUBLIC_KEY` through `get`: Crockford base32 of exactly 32 bytes. Used by
+/// `licence-open`, which needs nothing else.
+pub fn licence_public_key_from_vars(
+    get: impl Fn(&str) -> Option<String>,
+) -> Result<[u8; 32], ConfigError> {
+    base32::decode(&required(&get, "STB_LICENCE_PUBLIC_KEY")?)
+        .ok()
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes.as_slice()).ok())
+        .ok_or(ConfigError::Invalid("STB_LICENCE_PUBLIC_KEY"))
+}
+
+/// Reads `STB_LICENCE_PUBLIC_KEY` from the process environment.
+pub fn licence_public_key_from_env() -> Result<[u8; 32], ConfigError> {
+    licence_public_key_from_vars(|name| std::env::var(name).ok())
+}
+
+/// Reads the signer's settings from the process environment (see [`signer_from_vars`]).
+pub fn signer_from_env() -> Result<(PathBuf, [u8; 32]), ConfigError> {
+    signer_from_vars(|name| std::env::var(name).ok())
 }
 
 /// True when `number` is `62` followed by 8 to 13 ASCII digits, as `https://wa.me/<number>`
@@ -130,6 +175,9 @@ mod tests {
     use super::*;
     use std::collections::HashMap;
 
+    /// Base32 of the bytes 1 to 32: a well-formed public key for the tests.
+    const TEST_PUBLIC_KEY: &str = "041061050R3GG28A1C60T3GF208H44RM2MB1E60S38DHR78Y3WG0";
+
     fn vars(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
         let map: HashMap<String, String> = pairs
             .iter()
@@ -141,6 +189,8 @@ mod tests {
     #[test]
     fn from_vars_reads_all_values() {
         let config = Config::from_vars(vars(&[
+            ("STB_SIGNER_SOCKET", "/run/stb-signer/signer.sock"),
+            ("STB_LICENCE_PUBLIC_KEY", TEST_PUBLIC_KEY),
             ("STB_BIND", "127.0.0.1:8080"),
             ("STB_DATABASE_PATH", "/tmp/x.db"),
             ("STB_BASE_URL", "https://sistemtokobangunan.com"),
@@ -158,6 +208,8 @@ mod tests {
     #[test]
     fn bind_defaults_to_localhost_8080() {
         let config = Config::from_vars(vars(&[
+            ("STB_SIGNER_SOCKET", "/run/stb-signer/signer.sock"),
+            ("STB_LICENCE_PUBLIC_KEY", TEST_PUBLIC_KEY),
             ("STB_DATABASE_PATH", "/tmp/x.db"),
             ("STB_BASE_URL", "https://sistemtokobangunan.com"),
             ("STB_WHATSAPP_NUMBER", "6281234567890"),
@@ -170,6 +222,8 @@ mod tests {
     #[test]
     fn missing_database_path_is_error() {
         let result = Config::from_vars(vars(&[
+            ("STB_SIGNER_SOCKET", "/run/stb-signer/signer.sock"),
+            ("STB_LICENCE_PUBLIC_KEY", TEST_PUBLIC_KEY),
             ("STB_BASE_URL", "https://sistemtokobangunan.com"),
             ("STB_WHATSAPP_NUMBER", "6281234567890"),
             ("STB_CONTACT_EMAIL", "sistemtokobangunan@gmail.com"),
@@ -180,6 +234,8 @@ mod tests {
     #[test]
     fn base_url_trailing_slash_removed() {
         let config = Config::from_vars(vars(&[
+            ("STB_SIGNER_SOCKET", "/run/stb-signer/signer.sock"),
+            ("STB_LICENCE_PUBLIC_KEY", TEST_PUBLIC_KEY),
             ("STB_DATABASE_PATH", "/tmp/x.db"),
             ("STB_BASE_URL", "https://x.com/"),
             ("STB_WHATSAPP_NUMBER", "6281234567890"),
@@ -192,6 +248,8 @@ mod tests {
     #[test]
     fn missing_base_url_is_error() {
         let result = Config::from_vars(vars(&[
+            ("STB_SIGNER_SOCKET", "/run/stb-signer/signer.sock"),
+            ("STB_LICENCE_PUBLIC_KEY", TEST_PUBLIC_KEY),
             ("STB_DATABASE_PATH", "/tmp/x.db"),
             ("STB_WHATSAPP_NUMBER", "6281234567890"),
             ("STB_CONTACT_EMAIL", "sistemtokobangunan@gmail.com"),
@@ -202,6 +260,8 @@ mod tests {
     #[test]
     fn missing_whatsapp_number_is_error() {
         let result = Config::from_vars(vars(&[
+            ("STB_SIGNER_SOCKET", "/run/stb-signer/signer.sock"),
+            ("STB_LICENCE_PUBLIC_KEY", TEST_PUBLIC_KEY),
             ("STB_DATABASE_PATH", "/tmp/x.db"),
             ("STB_BASE_URL", "https://sistemtokobangunan.com"),
             ("STB_CONTACT_EMAIL", "sistemtokobangunan@gmail.com"),
@@ -212,6 +272,8 @@ mod tests {
     #[test]
     fn unparsable_bind_is_invalid() {
         let result = Config::from_vars(vars(&[
+            ("STB_SIGNER_SOCKET", "/run/stb-signer/signer.sock"),
+            ("STB_LICENCE_PUBLIC_KEY", TEST_PUBLIC_KEY),
             ("STB_BIND", "not-an-address"),
             ("STB_DATABASE_PATH", "/tmp/x.db"),
             ("STB_BASE_URL", "https://sistemtokobangunan.com"),
@@ -224,6 +286,8 @@ mod tests {
     #[test]
     fn empty_database_path_is_missing() {
         let result = Config::from_vars(vars(&[
+            ("STB_SIGNER_SOCKET", "/run/stb-signer/signer.sock"),
+            ("STB_LICENCE_PUBLIC_KEY", TEST_PUBLIC_KEY),
             ("STB_DATABASE_PATH", ""),
             ("STB_BASE_URL", "https://sistemtokobangunan.com"),
             ("STB_WHATSAPP_NUMBER", "6281234567890"),
@@ -235,6 +299,8 @@ mod tests {
     #[test]
     fn whitespace_only_values_are_missing() {
         let result = Config::from_vars(vars(&[
+            ("STB_SIGNER_SOCKET", "/run/stb-signer/signer.sock"),
+            ("STB_LICENCE_PUBLIC_KEY", TEST_PUBLIC_KEY),
             ("STB_DATABASE_PATH", "/tmp/x.db"),
             ("STB_BASE_URL", "  "),
             ("STB_WHATSAPP_NUMBER", "6281234567890"),
@@ -243,6 +309,8 @@ mod tests {
         assert_eq!(result, Err(ConfigError::Missing("STB_BASE_URL")));
 
         let result = Config::from_vars(vars(&[
+            ("STB_SIGNER_SOCKET", "/run/stb-signer/signer.sock"),
+            ("STB_LICENCE_PUBLIC_KEY", TEST_PUBLIC_KEY),
             ("STB_DATABASE_PATH", "/tmp/x.db"),
             ("STB_BASE_URL", "https://sistemtokobangunan.com"),
             ("STB_WHATSAPP_NUMBER", " \t"),
@@ -274,6 +342,8 @@ mod tests {
 
     fn with_whatsapp(number: &str) -> Result<Config, ConfigError> {
         Config::from_vars(vars(&[
+            ("STB_SIGNER_SOCKET", "/run/stb-signer/signer.sock"),
+            ("STB_LICENCE_PUBLIC_KEY", TEST_PUBLIC_KEY),
             ("STB_DATABASE_PATH", "/tmp/x.db"),
             ("STB_BASE_URL", "https://sistemtokobangunan.com"),
             ("STB_WHATSAPP_NUMBER", number),
@@ -315,6 +385,8 @@ mod tests {
 
     fn with_email(email: &str) -> Result<Config, ConfigError> {
         Config::from_vars(vars(&[
+            ("STB_SIGNER_SOCKET", "/run/stb-signer/signer.sock"),
+            ("STB_LICENCE_PUBLIC_KEY", TEST_PUBLIC_KEY),
             ("STB_DATABASE_PATH", "/tmp/x.db"),
             ("STB_BASE_URL", "https://sistemtokobangunan.com"),
             ("STB_WHATSAPP_NUMBER", "6281234567890"),
@@ -325,6 +397,8 @@ mod tests {
     #[test]
     fn missing_contact_email_is_error() {
         let result = Config::from_vars(vars(&[
+            ("STB_SIGNER_SOCKET", "/run/stb-signer/signer.sock"),
+            ("STB_LICENCE_PUBLIC_KEY", TEST_PUBLIC_KEY),
             ("STB_DATABASE_PATH", "/tmp/x.db"),
             ("STB_BASE_URL", "https://sistemtokobangunan.com"),
             ("STB_WHATSAPP_NUMBER", "6281234567890"),
@@ -400,11 +474,86 @@ mod tests {
     #[test]
     fn base_url_only_slash_is_invalid() {
         let result = Config::from_vars(vars(&[
+            ("STB_SIGNER_SOCKET", "/run/stb-signer/signer.sock"),
+            ("STB_LICENCE_PUBLIC_KEY", TEST_PUBLIC_KEY),
             ("STB_DATABASE_PATH", "/tmp/x.db"),
             ("STB_BASE_URL", "/"),
             ("STB_WHATSAPP_NUMBER", "6281234567890"),
             ("STB_CONTACT_EMAIL", "sistemtokobangunan@gmail.com"),
         ]));
         assert_eq!(result, Err(ConfigError::Invalid("STB_BASE_URL")));
+    }
+
+    fn with_licence_vars(socket: &str, public_key: &str) -> Result<Config, ConfigError> {
+        let mut pairs = vec![
+            ("STB_DATABASE_PATH", "/tmp/x.db"),
+            ("STB_BASE_URL", "https://sistemtokobangunan.com"),
+            ("STB_WHATSAPP_NUMBER", "6281234567890"),
+            ("STB_CONTACT_EMAIL", "sistemtokobangunan@gmail.com"),
+        ];
+        if !socket.is_empty() {
+            pairs.push(("STB_SIGNER_SOCKET", socket));
+        }
+        if !public_key.is_empty() {
+            pairs.push(("STB_LICENCE_PUBLIC_KEY", public_key));
+        }
+        Config::from_vars(vars(&pairs))
+    }
+
+    #[test]
+    fn signer_socket_and_public_key_are_read() {
+        let config = with_licence_vars("/run/stb-signer/signer.sock", TEST_PUBLIC_KEY).unwrap();
+        assert_eq!(
+            config.signer_socket,
+            PathBuf::from("/run/stb-signer/signer.sock")
+        );
+        let expected: Vec<u8> = (1..=32).collect();
+        assert_eq!(config.licence_public_key.as_slice(), expected.as_slice());
+    }
+
+    #[test]
+    fn public_key_is_read_in_any_case_with_spaces_around() {
+        let lower = format!(" {} ", TEST_PUBLIC_KEY.to_lowercase());
+        let config = with_licence_vars("/run/s.sock", &lower).unwrap();
+        let expected: Vec<u8> = (1..=32).collect();
+        assert_eq!(config.licence_public_key.as_slice(), expected.as_slice());
+    }
+
+    #[test]
+    fn missing_signer_socket_or_public_key_is_error() {
+        assert_eq!(
+            with_licence_vars("", TEST_PUBLIC_KEY),
+            Err(ConfigError::Missing("STB_SIGNER_SOCKET"))
+        );
+        assert_eq!(
+            with_licence_vars(" ", TEST_PUBLIC_KEY),
+            Err(ConfigError::Missing("STB_SIGNER_SOCKET"))
+        );
+        assert_eq!(
+            with_licence_vars("/run/s.sock", ""),
+            Err(ConfigError::Missing("STB_LICENCE_PUBLIC_KEY"))
+        );
+        assert_eq!(
+            with_licence_vars("/run/s.sock", "\t"),
+            Err(ConfigError::Missing("STB_LICENCE_PUBLIC_KEY"))
+        );
+    }
+
+    #[test]
+    fn public_key_not_32_bytes_of_base32_is_invalid() {
+        let short = &TEST_PUBLIC_KEY[..51];
+        let long = format!("{TEST_PUBLIC_KEY}00");
+        for key in [
+            short,
+            long.as_str(),
+            "041061050R3GG28A1C60T3GF208H44RM2MB1E60S38DHR78Y3WGU",
+            "REPLACE_WITH_THE_PUBLIC_KEY",
+        ] {
+            assert_eq!(
+                with_licence_vars("/run/s.sock", key),
+                Err(ConfigError::Invalid("STB_LICENCE_PUBLIC_KEY")),
+                "for {key:?}"
+            );
+        }
     }
 }
