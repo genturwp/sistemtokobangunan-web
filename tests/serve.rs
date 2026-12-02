@@ -18,6 +18,11 @@ fn serve_exits_cleanly_on_sigterm() {
         .env("STB_BASE_URL", "http://localhost")
         .env("STB_WHATSAPP_NUMBER", "6281234567890")
         .env("STB_CONTACT_EMAIL", "kontak@example.test")
+        .env("STB_SIGNER_SOCKET", "/nonexistent/stb-signer.sock")
+        .env(
+            "STB_LICENCE_PUBLIC_KEY",
+            "041061050R3GG28A1C60T3GF208H44RM2MB1E60S38DHR78Y3WG0",
+        )
         .env("RUST_LOG", "info")
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

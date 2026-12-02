@@ -1,5 +1,6 @@
 //! `stb-web` binary. Usage: `stb-web serve | waitlist-export <file.csv> | backup <dest.db>`.
 
+use std::net::SocketAddr;
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -7,6 +8,8 @@ use std::sync::Arc;
 use stb_web::admin_cli;
 use stb_web::config::{self, Config};
 use stb_web::db::Db;
+use stb_web::signer::{SocketSigner, SystemClock};
+use stb_web::web::licence_api::LicenceApi;
 use stb_web::web::{AppState, router};
 use tracing_subscriber::EnvFilter;
 
@@ -129,15 +132,26 @@ fn serve() -> ExitCode {
 
 async fn run(config: Config, db: Db) -> std::io::Result<()> {
     let bind = config.bind;
+    // The licence key stays with `stb-signer`; the website only asks it over its socket
+    // (ADR-0004, ADR-0105 §4). Never a `TestSigner` here (plan 27 ruling Z19).
+    let licence = LicenceApi::new(
+        Arc::new(SocketSigner::new(&config.signer_socket)),
+        Arc::new(SystemClock),
+    );
     let state = AppState {
         config: Arc::new(config),
         db,
+        licence,
     };
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!(%bind, "listening");
-    axum::serve(listener, router(state))
-        .with_graceful_shutdown(shutdown_signal())
-        .await
+    // The peer address is the licence API's rate-limit client when no proxy names one.
+    axum::serve(
+        listener,
+        router(state).into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(shutdown_signal())
+    .await
 }
 
 /// Resolves on Ctrl+C, or on SIGTERM on unix (what systemd sends to stop a service).

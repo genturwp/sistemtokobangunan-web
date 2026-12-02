@@ -130,6 +130,16 @@ pub fn active_activation(
     .optional()
 }
 
+/// The activation `act`, revoked or not, if it exists. The caller checks it is the key's.
+pub fn find_activation(conn: &Connection, act: i64) -> rusqlite::Result<Option<ActivationRow>> {
+    conn.query_row(
+        &format!("SELECT {ACTIVATION_COLUMNS} FROM activation WHERE act = ?1"),
+        [act],
+        activation_row,
+    )
+    .optional()
+}
+
 /// Whether the key was ever activated.
 pub fn has_activations(conn: &Connection, key_id: i64) -> rusqlite::Result<bool> {
     conn.query_row(

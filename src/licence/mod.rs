@@ -1,9 +1,11 @@
 //! Licence keys and their activations on the website (ADR-0105 §1–§3, RFC-0006 *The website*).
 //!
 //! [`rules`] decides what an activation request does; [`repo`] reads and writes the
-//! `licence_key` and `activation` tables. The formats (keys, fingerprint parts, signed licences)
+//! `licence_key` and `activation` tables; [`issue`] builds, signs and checks the licences and
+//! notices it hands out. The formats (keys, fingerprint parts, signed licences)
 //! come from the app's `stb-licence` crate (ADR-0101 §1).
 
+pub mod issue;
 pub mod repo;
 pub mod rules;
 
