@@ -6,6 +6,19 @@ licence API in `stb-web` and the licence signer `stb-signer`, a second binary an
 process that reads the licence private key. See RFC-0001, RFC-0006, ADR-0003, ADR-0004, ADR-0009
 and ADR-0105 in the SistemTokoBangunan wiki. Deployment: `deploy/README.md`.
 
+## Build
+
+The licence formats come from the app repository's `crates/licence`, taken by path
+(`../app/crates/licence`, ADR-0101 §1), so **the app repository must be checked out beside this
+one** as `../app`. `--locked` does not pin a path dependency: a build compiles whatever `../app`
+has checked out. For a release build `../app` is on `main` at the merged licence crate
+(`3269b43` or later) with nothing changed (`git -C ../app status --porcelain` prints nothing),
+and `git -C ../app rev-parse HEAD` goes in the deploy log; a build on the server needs both
+repositories side by side there. See `deploy/README.md` step 1.
+
+`cargo run -- …` runs `stb-web` (the default binary); the signer is
+`cargo run --bin stb-signer -- …`.
+
 ## Run
 
 The licence API signs through a running signer. For a local run, first start one with a

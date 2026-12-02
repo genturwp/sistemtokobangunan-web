@@ -6,7 +6,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -23,7 +23,9 @@ use stb_licence::{
 use stb_web::config::Config;
 use stb_web::db::Db;
 use stb_web::licence::{NewKey, repo};
-use stb_web::signer::{Clock, Signer, SignerError, SocketSigner, TestSigner};
+use stb_web::signer::{
+    self, Clock, Signer, SignerError, SigningService, SocketSigner, SystemClock, TestSigner,
+};
 use stb_web::web::licence_api::{LicenceApi, SIGNS_PER_KEY};
 use stb_web::web::{AppState, router};
 use time::macros::{date, datetime};
@@ -687,14 +689,209 @@ async fn a_refresh_the_signer_could_not_sign_is_given_on_the_next_check() {
     assert_eq!(open_licence(&answer["licence"]).fp, changed);
 }
 
+/// A signer the test switches between [`DOWN`] (cannot be reached), [`WRONG`] (signs with
+/// another seed, so nothing opens with the public key) and [`UP`]; it counts what it is asked.
+struct SwitchSigner {
+    mode: AtomicU8,
+    asked: AtomicUsize,
+}
+
+const DOWN: u8 = 0;
+const WRONG: u8 = 1;
+const UP: u8 = 2;
+
+impl SwitchSigner {
+    fn new(mode: u8) -> Arc<SwitchSigner> {
+        Arc::new(SwitchSigner {
+            mode: AtomicU8::new(mode),
+            asked: AtomicUsize::new(0),
+        })
+    }
+
+    fn set(&self, mode: u8) {
+        self.mode.store(mode, Ordering::SeqCst);
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+}
+
+impl Signer for SwitchSigner {
+    fn sign(&self, payload: &[u8]) -> Result<[u8; 64], SignerError> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        match self.mode.load(Ordering::SeqCst) {
+            DOWN => Err(SignerError::Unavailable(std::io::Error::other("down"))),
+            WRONG => TestSigner { seed: [8; 32] }.sign(payload),
+            _ => TestSigner { seed: SEED }.sign(payload),
+        }
+    }
+}
+
+/// The activation request of `api`'s key from the PC `fp`.
+fn activation_body(api: &Api, fp: &[String; 2]) -> String {
+    json!({"key": api.key.as_str(), "fp": fp, "app_version": "1.0.0"}).to_string()
+}
+
+/// The `act` of the key's only activation.
+fn only_act(api: &Api) -> i64 {
+    api.db
+        .lock_blocking()
+        .query_row(
+            "SELECT act FROM activation WHERE key_id = ?1",
+            [api.key_id],
+            |row| row.get(0),
+        )
+        .unwrap()
+}
+
 #[tokio::test]
 async fn a_signature_that_does_not_open_with_the_public_key_is_busy() {
     let api = api();
-    let wrong = api.with_signer(Arc::new(TestSigner { seed: [8; 32] }));
-    let body = json!({"key": api.key.as_str(), "fp": pc("one"), "app_version": "1.0.0"});
-    let (status, answer) = send(&wrong, ACTIVATE, body.to_string(), Some(CLIENT)).await;
+    let switch = SwitchSigner::new(WRONG);
+    let app = api.with_signer(Arc::clone(&switch) as Arc<dyn Signer>);
+    let body = activation_body(&api, &pc("one"));
+    let (status, answer) = send(&app, ACTIVATE, body.clone(), Some(CLIENT)).await;
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(answer, error("busy"));
+
+    // Left behind: the activation, committed before signing, active and not counted.
+    assert_eq!(api.counts(), (0, 1, 1));
+    let act = only_act(&api);
+    let stored = repo::find_activation(&api.db.lock_blocking(), act)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.fp, pc("one"));
+    assert_eq!(stored.revoked_at, None);
+
+    // With the right signer the retry is the same PC: the same act, nothing more counted.
+    switch.set(UP);
+    let (status, answer) = send(&app, ACTIVATE, body.clone(), Some(CLIENT)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(act_of(&answer), act);
+    assert_eq!(api.counts(), (0, 1, 1));
+
+    // The wrong signature was still a signature: it used one of the key's six (ruling Z24).
+    for i in 0..4 {
+        let (status, answer) = send(&app, ACTIVATE, body.clone(), Some(CLIENT)).await;
+        assert_eq!(status, StatusCode::OK, "answer {i}: {answer}");
+    }
+    let (status, answer) = send(&app, ACTIVATE, body, Some(CLIENT)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(answer, error("busy"));
+    assert_eq!(switch.asked(), 6);
+}
+
+fn act_of(answer: &Value) -> i64 {
+    act(&open_licence(&answer["licence"]))
+}
+
+#[tokio::test]
+async fn a_move_at_the_keys_cap_is_busy_and_commits_nothing() {
+    let api = api();
+    let switch = SwitchSigner::new(UP);
+    let app = api.with_signer(Arc::clone(&switch) as Arc<dyn Signer>);
+    let one = activation_body(&api, &pc("one"));
+    for i in 0..SIGNS_PER_KEY {
+        let (status, answer) = send(&app, ACTIVATE, one.clone(), Some(CLIENT)).await;
+        assert_eq!(status, StatusCode::OK, "answer {i}: {answer}");
+        api.clock.advance(Duration::minutes(1));
+    }
+    let first = only_act(&api);
+
+    // Ruling Z24: the cap is checked before the move is committed.
+    let two = activation_body(&api, &pc("two"));
+    let (status, answer) = send(&app, ACTIVATE, two.clone(), Some(CLIENT)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(answer, error("busy"));
+    assert_eq!(api.counts(), (0, 1, 1), "nothing recorded, no move counted");
+    let stored = repo::find_activation(&api.db.lock_blocking(), first)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.revoked_at, None, "the old PC keeps its licence");
+    assert_eq!(switch.asked(), SIGNS_PER_KEY, "the signer was not asked");
+
+    // An hour after the first signed answer, the move goes through.
+    api.clock.advance(Duration::minutes(55));
+    let (status, answer) = send(&app, ACTIVATE, two, Some(CLIENT)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(open_licence(&answer["licence"]).fp, pc("two"));
+    assert_eq!(api.counts(), (1, 2, 1));
+}
+
+#[tokio::test]
+async fn signer_failures_do_not_use_the_keys_count() {
+    let api = api();
+    let switch = SwitchSigner::new(DOWN);
+    let app = api.with_signer(Arc::clone(&switch) as Arc<dyn Signer>);
+    let body = activation_body(&api, &pc("one"));
+    for i in 0..SIGNS_PER_KEY {
+        let (status, answer) = send(&app, ACTIVATE, body.clone(), Some(CLIENT)).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "attempt {i}");
+        assert_eq!(answer, error("busy"));
+        api.clock.advance(Duration::minutes(1));
+    }
+    assert_eq!(switch.asked(), SIGNS_PER_KEY);
+
+    // The signer is back: the next request signs, within the same hour.
+    switch.set(UP);
+    let (status, answer) = send(&app, ACTIVATE, body, Some(CLIENT)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["result"], "licence");
+    assert_eq!(api.counts(), (0, 1, 1));
+}
+
+#[tokio::test]
+async fn the_api_signs_through_a_real_signer_on_its_socket() {
+    // Router -> SocketSigner -> SigningService on a socket -> verification -> the answer, which
+    // opens with the crate as the app opens it: the wire format between the two halves.
+    let api = api();
+    let dir = tempfile::Builder::new()
+        .prefix("sg")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let socket = dir.path().join("s");
+    let log = dir.path().join("log");
+    let service = Arc::new(SigningService::new(SEED, 1, &log, Arc::new(SystemClock)).unwrap());
+    let listener = signer::bind(&socket).unwrap();
+    std::thread::spawn(move || signer::serve(listener, service));
+    let app = api.with_signer(Arc::new(SocketSigner::new(&socket)));
+
+    let (status, answer) = send(
+        &app,
+        ACTIVATE,
+        activation_body(&api, &pc("one")),
+        Some(CLIENT),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let licence = open_licence(&answer["licence"]);
+    assert_eq!(licence.key, api.key.as_str());
+    assert_eq!(licence.store, "TB Maju Jaya");
+    assert_eq!(licence.fp, pc("one"));
+
+    // A move, then the old PC's check: a moved notice signed through the socket.
+    api.clock.advance(Duration::days(1));
+    let (status, answer) = send(
+        &app,
+        ACTIVATE,
+        activation_body(&api, &pc("two")),
+        Some(CLIENT),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let status_body = json!({"key": api.key.as_str(), "act": licence.act, "fp": pc("one"),
+                             "app_version": "1.0.0"});
+    let (status, answer) = send(&app, STATUS, status_body.to_string(), Some(CLIENT)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let notice = open_notice(&answer["notice"]);
+    assert_eq!(notice.kind, NoticeKind::Moved);
+    assert_eq!(notice.act, licence.act);
+
+    // The signer logged the three signatures.
+    let logged = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(logged.lines().count(), 3, "{logged}");
+    assert!(logged.lines().all(|line| line.contains(api.key.as_str())));
 }
 
 #[tokio::test]

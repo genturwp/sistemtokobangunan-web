@@ -6,10 +6,13 @@
 //! `{"signature":"<base32>"}` or `{"error":"<word>"}`. Before signing, the signer checks the
 //! payload with the licence crate's [`validate_payload`] (a well-formed format-1 licence or
 //! notice, ADR-0105 §4) and that its `kid` is the signer's own (plan 27 ruling Z15). It appends
-//! one line per signature to its own log (UTC time, kind, key, SHA-256 of the payload; never the
-//! payload or the seed) and refuses more than [`HOURLY_CAP`] signatures in any rolling hour
-//! (ruling L14), so a compromised web process can ask for signatures but cannot read the key,
-//! and what it can ask for is bounded and recorded.
+//! one line per signature to its own log (UTC time, kind, key, the licence's edition or the
+//! notice's kind, `act`, SHA-256 of the payload; never the payload or the seed; ruling Z20-8)
+//! and refuses more than [`HOURLY_CAP`] signatures in any rolling hour (ruling L14), so a
+//! compromised web process can ask for signatures but cannot read the key, and what it can ask
+//! for is bounded and recorded. Refusals for the cap are logged at most once a minute, with
+//! their count, and a connection gets one deadline for its whole request line, with at most
+//! [`MAX_CONNECTIONS`] served at once (ruling Z20).
 //!
 //! [`SocketSigner`] is the website's client; [`TestSigner`] signs in process for tests and a
 //! local development run, never in production (ruling Z19).
@@ -18,16 +21,17 @@ pub mod client;
 
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions, Permissions};
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use stb_licence::{LicenceError, Opened, base32, validate_payload};
+use stb_licence::{LicenceError, NoticeKind, Opened, base32, validate_payload};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 
@@ -55,11 +59,19 @@ const SEED_MODE: u32 = 0o600;
 /// The log file's mode: it holds no secret, but only the signer's user needs it.
 const LOG_MODE: u32 = 0o600;
 
-/// How long one side waits for the other to write or read its line.
+/// How long one side waits for the other to write or read its line: on the signer's side, the
+/// one deadline for a connection's whole request line (ruling Z20-1).
 pub const IO_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// The most connections the signer serves at once; one beyond them is closed at once (ruling
+/// Z20-1).
+pub const MAX_CONNECTIONS: usize = 32;
 
 /// The rolling window of [`HOURLY_CAP`].
 const WINDOW: Duration = Duration::from_secs(60 * 60);
+
+/// The least time between two 'refused busy' lines in the log (ruling Z20-3).
+const REFUSAL_LINE_EVERY: Duration = Duration::from_secs(60);
 
 /// Something that signs licence and notice payloads: the signer behind its socket
 /// ([`SocketSigner`]) or, in tests, [`TestSigner`].
@@ -171,10 +183,13 @@ pub(crate) const BUSY: &str = "busy";
 /// The answer word for a log that cannot be written.
 pub(crate) const LOG_FAILED: &str = "log_failed";
 
-/// What a payload is, and its key, for the log line.
+/// What a payload is, for the log line: its kind, key, the licence's edition or the notice's
+/// kind, and `act` (ruling Z20-8). All checked by [`validate_payload`]: no free text.
 struct Checked {
     kind: &'static str,
     key: String,
+    what: &'static str,
+    act: u64,
 }
 
 /// The checks before signing (ADR-0105 §4; ruling Z15): a well-formed format-1 licence or
@@ -184,14 +199,33 @@ fn check(payload: &[u8], kid: u8) -> Result<Checked, Refusal> {
         LicenceError::NewerFormat => Refusal::NewerFormat,
         _ => Refusal::Damaged,
     })?;
-    let (kind, payload_kid, key) = match opened {
-        Opened::Licence(licence) => ("licence", licence.kid, licence.key),
-        Opened::Notice(notice) => ("notice", notice.kid, notice.key),
+    let (payload_kid, checked) = match opened {
+        Opened::Licence(licence) => (
+            licence.kid,
+            Checked {
+                kind: "licence",
+                key: licence.key,
+                what: licence.edition.code(),
+                act: licence.act,
+            },
+        ),
+        Opened::Notice(notice) => (
+            notice.kid,
+            Checked {
+                kind: "notice",
+                key: notice.key,
+                what: match notice.kind {
+                    NoticeKind::Moved => "moved",
+                    NoticeKind::Blocked => "blocked",
+                },
+                act: notice.act,
+            },
+        ),
     };
     if payload_kid != kid {
         return Err(Refusal::WrongKid);
     }
-    Ok(Checked { kind, key })
+    Ok(checked)
 }
 
 /// A clock: UTC for what is written (the signer's log; the licence API's payloads and rows), a
@@ -219,11 +253,27 @@ impl Clock for SystemClock {
     }
 }
 
+/// Where the signer appends its lines: the log [`File`] in production; tests inject their own.
+pub trait SignatureLog: Send {
+    /// Appends `line` and makes it durable before returning.
+    fn append(&mut self, line: &str) -> io::Result<()>;
+}
+
+impl SignatureLog for File {
+    fn append(&mut self, line: &str) -> io::Result<()> {
+        self.write_all(line.as_bytes())?;
+        self.sync_data()
+    }
+}
+
 /// What the lock guards: the log and the instants of the signatures of the last hour, so the
-/// cap check, the log line and the count are one step.
+/// cap check, the log line and the count are one step; and the refusals for the cap not yet
+/// logged, with when the last 'refused busy' line was written.
 struct State {
-    log: File,
+    log: Box<dyn SignatureLog>,
     recent: VecDeque<Instant>,
+    refusals_unlogged: u64,
+    last_refusal_line: Option<Instant>,
 }
 
 /// The signer's work behind its socket: checks, the cap, the log, the signature.
@@ -256,15 +306,27 @@ impl SigningService {
             .create(true)
             .mode(LOG_MODE)
             .open(log)?;
-        Ok(SigningService {
+        Ok(SigningService::with_log(seed, kid, Box::new(log), clock))
+    }
+
+    /// A service signing for `kid` with `seed`, appending to `log`.
+    pub fn with_log(
+        seed: [u8; 32],
+        kid: u8,
+        log: Box<dyn SignatureLog>,
+        clock: Arc<dyn Clock>,
+    ) -> SigningService {
+        SigningService {
             seed,
             kid,
             clock,
             state: Mutex::new(State {
                 log,
                 recent: VecDeque::with_capacity(HOURLY_CAP),
+                refusals_unlogged: 0,
+                last_refusal_line: None,
             }),
-        })
+        }
     }
 
     /// The answer line, newline included, to one request line (newline included). The caller
@@ -288,8 +350,9 @@ impl SigningService {
     }
 
     /// Checks `payload`, counts it against the cap, logs it and signs it. A refused payload
-    /// is neither logged nor counted; a refusal for the cap is logged as one line without the
-    /// payload; a signature whose log line cannot be written is not given.
+    /// is neither logged nor counted; refusals for the cap are logged without the payload, at
+    /// most one line a minute carrying their count since the last line; a signature whose log
+    /// line cannot be written is not given.
     fn sign(&self, payload: &[u8]) -> Result<[u8; 64], Refusal> {
         let checked = check(payload, self.kid)?;
         let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -303,18 +366,29 @@ impl SigningService {
         }
         let time = self.log_time()?;
         if state.recent.len() >= HOURLY_CAP {
-            // Best effort: the refusal stands whether or not it could be logged.
-            let _ = write_log_line(&mut state.log, &format!("{time} refused {BUSY}\n"));
+            state.refusals_unlogged += 1;
+            let due = state
+                .last_refusal_line
+                .is_none_or(|last| now.saturating_duration_since(last) >= REFUSAL_LINE_EVERY);
+            // Best effort: the refusal stands whether or not it could be logged; a line not
+            // written leaves the count for the next one.
+            let line = format!("{time} refused {BUSY} {}\n", state.refusals_unlogged);
+            if due && state.log.append(&line).is_ok() {
+                state.refusals_unlogged = 0;
+                state.last_refusal_line = Some(now);
+            }
             return Err(Refusal::Busy);
         }
         let signature = stb_licence::sign(&self.seed, payload);
         let line = format!(
-            "{time} {} {} {}\n",
+            "{time} {} {} {} {} {}\n",
             checked.kind,
             checked.key,
+            checked.what,
+            checked.act,
             sha256_hex(payload)
         );
-        write_log_line(&mut state.log, &line).map_err(|_| Refusal::LogFailed)?;
+        state.log.append(&line).map_err(|_| Refusal::LogFailed)?;
         state.recent.push_back(now);
         Ok(signature)
     }
@@ -328,12 +402,6 @@ impl SigningService {
             .and_then(|time| time.format(&Rfc3339).ok())
             .ok_or(Refusal::LogFailed)
     }
-}
-
-/// Appends one line and makes it durable before the signature leaves the process.
-fn write_log_line(log: &mut File, line: &str) -> io::Result<()> {
-    log.write_all(line.as_bytes())?;
-    log.sync_data()
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -360,8 +428,10 @@ fn answer_line(answer: &Answer) -> Vec<u8> {
 
 /// Binds the signer's socket at `path` and gives it [`SOCKET_MODE`].
 ///
-/// A socket file left by a stopped signer (nothing accepts on it) is replaced; a live socket or
-/// any other file at `path` is an error and is left alone. The socket exists with the process's
+/// A socket file left by a stopped signer is replaced only when connecting to it is refused
+/// (`ConnectionRefused`: nothing listens). A live socket, a socket that cannot be connected to
+/// for any other reason (no permission, a full backlog that times out: a signer may still
+/// listen), or any other file at `path` is an error and is left alone (ruling Z20-2). The socket exists with the process's
 /// umask for the moment between `bind` and the mode change: its directory (owned by the signer,
 /// group `stb`, no access for others) is what keeps others out in that moment.
 pub fn bind(path: &Path) -> io::Result<UnixListener> {
@@ -372,29 +442,79 @@ pub fn bind(path: &Path) -> io::Result<UnixListener> {
                 format!("{} exists and is not a socket", path.display()),
             ));
         }
-        if UnixStream::connect(path).is_ok() {
-            return Err(io::Error::new(
-                io::ErrorKind::AddrInUse,
-                format!("a signer already listens on {}", path.display()),
-            ));
+        match UnixStream::connect(path) {
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrInUse,
+                    format!("a signer already listens on {}", path.display()),
+                ));
+            }
+            Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+                std::fs::remove_file(path)?;
+            }
+            Err(error) => {
+                return Err(io::Error::new(
+                    error.kind(),
+                    format!(
+                        "cannot tell whether a signer listens on {} ({error}); remove it by \
+                         hand once no signer runs",
+                        path.display()
+                    ),
+                ));
+            }
         }
-        std::fs::remove_file(path)?;
     }
     let listener = UnixListener::bind(path)?;
     std::fs::set_permissions(path, Permissions::from_mode(SOCKET_MODE))?;
     Ok(listener)
 }
 
-/// Accepts connections on `listener` for ever, one thread per connection, one request per
-/// connection.
+/// The limits on the signer's connections (ruling Z20-1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServeLimits {
+    /// How long a connection may take to send its whole request line.
+    pub line_deadline: Duration,
+    /// The most connections served at once; a connection beyond them is closed at once.
+    pub max_connections: usize,
+}
+
+impl Default for ServeLimits {
+    /// [`IO_TIMEOUT`] and [`MAX_CONNECTIONS`].
+    fn default() -> ServeLimits {
+        ServeLimits {
+            line_deadline: IO_TIMEOUT,
+            max_connections: MAX_CONNECTIONS,
+        }
+    }
+}
+
+/// [`serve_with`] the default [`ServeLimits`].
 pub fn serve(listener: UnixListener, service: Arc<SigningService>) {
+    serve_with(listener, service, ServeLimits::default());
+}
+
+/// Accepts connections on `listener` for ever, one thread per connection, one request per
+/// connection, at most `limits.max_connections` at once: a connection beyond them is closed
+/// at once, unread and unanswered.
+pub fn serve_with(listener: UnixListener, service: Arc<SigningService>, limits: ServeLimits) {
+    let live = Arc::new(AtomicUsize::new(0));
     for stream in listener.incoming() {
         match stream {
             Ok(stream) => {
+                // Only this loop adds to `live`, so the check and the add cannot race.
+                if live.load(Ordering::SeqCst) >= limits.max_connections {
+                    drop(stream);
+                    continue;
+                }
+                let place = Place::take(&live);
                 let service = Arc::clone(&service);
                 let spawned = std::thread::Builder::new()
                     .name("stb-signer-conn".into())
-                    .spawn(move || handle(&stream, &service));
+                    .spawn(move || {
+                        let _place = place;
+                        handle(&stream, &service, limits.line_deadline);
+                    });
+                // A thread that could not start drops its closure, and with it the place.
                 if let Err(error) = spawned {
                     eprintln!("stb-signer: cannot start a connection thread: {error}");
                 }
@@ -408,23 +528,34 @@ pub fn serve(listener: UnixListener, service: Arc<SigningService>) {
     }
 }
 
-/// Reads one line of at most [`MAX_LINE`] bytes, newline included, and writes one answer line.
-/// A longer line, or one the client closed before its newline, is refused unread.
-fn handle(stream: &UnixStream, service: &SigningService) {
-    if stream.set_read_timeout(Some(IO_TIMEOUT)).is_err()
-        || stream.set_write_timeout(Some(IO_TIMEOUT)).is_err()
-    {
+/// One served connection's place under [`ServeLimits::max_connections`], given back when
+/// dropped.
+struct Place(Arc<AtomicUsize>);
+
+impl Place {
+    fn take(live: &Arc<AtomicUsize>) -> Place {
+        live.fetch_add(1, Ordering::SeqCst);
+        Place(Arc::clone(live))
+    }
+}
+
+impl Drop for Place {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Reads one line of at most [`MAX_LINE`] bytes, newline included, within `line_deadline` of
+/// the connection's start, and writes one answer line. A longer line, or one the client closed
+/// before its newline, is refused; a line not complete by the deadline is dropped unanswered.
+fn handle(stream: &UnixStream, service: &SigningService, line_deadline: Duration) {
+    let deadline = Instant::now() + line_deadline;
+    if stream.set_write_timeout(Some(IO_TIMEOUT)).is_err() {
         return;
     }
-    let mut line = Vec::new();
-    let mut reader = BufReader::new(stream);
-    if (&mut reader)
-        .take(MAX_LINE as u64)
-        .read_until(b'\n', &mut line)
-        .is_err()
-    {
+    let Ok(line) = read_line(stream, deadline) else {
         return;
-    }
+    };
     let complete = line.ends_with(b"\n");
     let answer = if complete {
         service.answer(&line)
@@ -437,9 +568,63 @@ fn handle(stream: &UnixStream, service: &SigningService) {
     }
     // A socket closed with unread input resets the connection on Linux, and the client would
     // lose the answer. Read and drop what is left of an over-long line, bounded by size and by
-    // the read timeout.
+    // the same deadline.
     let _ = writer.shutdown(std::net::Shutdown::Write);
-    let _ = io::copy(&mut reader.take(DRAIN_LIMIT), &mut io::sink());
+    drain(stream, deadline);
+}
+
+/// Reads up to and including the first newline, at most [`MAX_LINE`] bytes, until `deadline`:
+/// each read waits only for the time left, so a client sending a byte at a time cannot hold the
+/// connection past it. Returns what was read when the newline came, the client closed, or
+/// [`MAX_LINE`] bytes came without a newline; an error (`TimedOut`) at the deadline. Bytes
+/// after the newline are dropped: one request per connection.
+fn read_line(stream: &UnixStream, deadline: Instant) -> io::Result<Vec<u8>> {
+    let mut line = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        let want = (MAX_LINE - line.len()).min(chunk.len());
+        let read = match read_before(stream, deadline, &mut chunk[..want]) {
+            Ok(read) => read,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        if read == 0 {
+            return Ok(line);
+        }
+        if let Some(newline) = chunk[..read].iter().position(|byte| *byte == b'\n') {
+            line.extend_from_slice(&chunk[..=newline]);
+            return Ok(line);
+        }
+        line.extend_from_slice(&chunk[..read]);
+        if line.len() >= MAX_LINE {
+            return Ok(line);
+        }
+    }
+}
+
+/// One read into `buffer` that waits no later than `deadline`.
+fn read_before(stream: &UnixStream, deadline: Instant, buffer: &mut [u8]) -> io::Result<usize> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
+    stream.set_read_timeout(Some(left))?;
+    let mut reader = stream;
+    reader.read(buffer)
+}
+
+/// Reads and drops at most [`DRAIN_LIMIT`] bytes until the client closes or `deadline`.
+fn drain(stream: &UnixStream, deadline: Instant) {
+    let mut chunk = [0u8; 1024];
+    let mut drained = 0u64;
+    while drained < DRAIN_LIMIT {
+        match read_before(stream, deadline, &mut chunk) {
+            Ok(0) => return,
+            Ok(read) => drained += u64::try_from(read).unwrap_or(DRAIN_LIMIT),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return,
+        }
+    }
 }
 
 /// The most input read and dropped after refusing an over-long line.

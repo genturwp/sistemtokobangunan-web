@@ -61,6 +61,36 @@ impl<K: Eq + Hash + Copy> WindowCounter<K> {
     /// one is not.
     pub fn allow(&self, key: K, now: Instant) -> bool {
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let times = self.times(&mut seen, key, now);
+        if times.len() >= self.limit {
+            return false;
+        }
+        times.push_back(now);
+        true
+    }
+
+    /// Whether `key` may have one more event at `now`, without counting it: the caller counts
+    /// the event with [`WindowCounter::record`] once it has happened (ruling Z24: only a
+    /// signature that came back counts).
+    pub fn check(&self, key: K, now: Instant) -> bool {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        self.times(&mut seen, key, now).len() < self.limit
+    }
+
+    /// Counts one event of `key` at `now`, whether or not it was within the limit.
+    pub fn record(&self, key: K, now: Instant) {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        self.times(&mut seen, key, now).push_back(now);
+    }
+
+    /// The instants of `key`'s events still in the window at `now`, making room for `key` in a
+    /// full table first.
+    fn times<'a>(
+        &self,
+        seen: &'a mut HashMap<K, VecDeque<Instant>>,
+        key: K,
+        now: Instant,
+    ) -> &'a mut VecDeque<Instant> {
         if !seen.contains_key(&key) && seen.len() >= self.max_keys {
             seen.retain(|_, times| {
                 times
@@ -84,11 +114,7 @@ impl<K: Eq + Hash + Copy> WindowCounter<K> {
         {
             times.pop_front();
         }
-        if times.len() >= self.limit {
-            return false;
-        }
-        times.push_back(now);
-        true
+        times
     }
 
     /// How many keys the table holds.
@@ -267,6 +293,24 @@ mod tests {
         // At 10 minutes keys 1 and 2 are idle: both go, key 3 stays.
         assert!(counter.allow(4, start + WINDOW));
         assert_eq!(counter.len(), 2);
+    }
+
+    #[test]
+    fn check_does_not_count_and_record_counts_past_the_limit() {
+        let counter: WindowCounter<i64> = WindowCounter::new(2, WINDOW, 10);
+        let start = Instant::now();
+        for _ in 0..5 {
+            assert!(counter.check(1, start));
+        }
+        counter.record(1, start);
+        counter.record(1, start + Duration::from_secs(60));
+        assert!(!counter.check(1, start + Duration::from_secs(61)));
+        // A record beyond the limit still counts: the event happened. Once the first leaves the
+        // window, the two others still fill it.
+        counter.record(1, start + Duration::from_secs(62));
+        assert!(!counter.check(1, start + WINDOW));
+        assert!(counter.check(1, start + WINDOW + Duration::from_secs(60)));
+        assert!(counter.check(2, start), "another key is not held back");
     }
 
     #[test]

@@ -3,10 +3,11 @@
 //! Each test runs a real signer on a temporary Unix socket and talks to it through
 //! [`SocketSigner`], the client the website uses.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,8 +17,8 @@ use stb_licence::{
     PublicKeyEntry, base32, fingerprint_part, open, public_key, seal,
 };
 use stb_web::signer::{
-    self, Clock, HOURLY_CAP, MAX_LINE, SOCKET_MODE, SeedError, Signer, SignerError, SigningService,
-    SocketSigner, SystemClock, TestSigner,
+    self, Clock, HOURLY_CAP, MAX_LINE, SOCKET_MODE, SeedError, ServeLimits, SignatureLog, Signer,
+    SignerError, SigningService, SocketSigner, SystemClock, TestSigner,
 };
 use tempfile::TempDir;
 use time::macros::{date, datetime};
@@ -164,6 +165,35 @@ fn start(clock: Arc<dyn Clock>) -> Running {
     Running { dir, socket, log }
 }
 
+/// A signer with the system clock and the given connection limits.
+fn start_with(limits: ServeLimits) -> Running {
+    let dir = short_dir();
+    let socket = dir.path().join("s");
+    let log = dir.path().join("log");
+    let service = Arc::new(SigningService::new(SEED, 1, &log, Arc::new(SystemClock)).unwrap());
+    let listener = signer::bind(&socket).unwrap();
+    std::thread::spawn(move || signer::serve_with(listener, service, limits));
+    Running { dir, socket, log }
+}
+
+/// The request line for `payload`.
+fn request_line(payload: &[u8]) -> String {
+    format!("{{\"payload\":\"{}\"}}\n", base32::encode(payload))
+}
+
+/// Reads what the signer sends back until it closes: empty when it closed without answering
+/// (or reset the connection).
+fn read_all(stream: &mut UnixStream) -> String {
+    // macOS refuses the option (EINVAL) once the peer has closed; the read then ends at once.
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let mut answer = String::new();
+    match stream.read_to_string(&mut answer) {
+        Ok(_) => answer,
+        Err(error) if error.kind() == io::ErrorKind::ConnectionReset => String::new(),
+        Err(error) => panic!("{error}"),
+    }
+}
+
 fn start_now() -> Running {
     start(Arc::new(SystemClock))
 }
@@ -258,6 +288,32 @@ fn accepts_a_line_just_under_the_cap() {
 }
 
 #[test]
+fn a_line_of_exactly_max_line_is_read_and_one_byte_more_is_refused() {
+    let running = start_now();
+    let request = request_line(&licence_bytes());
+    let request = request.trim_end_matches('\n');
+    // JSON allows trailing spaces: pad the request to the exact length, newline included.
+    let padded = |length: usize| {
+        let mut line = request.to_owned();
+        line.push_str(&" ".repeat(length - request.len() - 1));
+        line.push('\n');
+        assert_eq!(line.len(), length);
+        line
+    };
+
+    let answer = running.raw(padded(MAX_LINE).as_bytes());
+    assert!(answer.starts_with("{\"signature\":\""), "{answer}");
+
+    let answer = running.raw(padded(MAX_LINE + 1).as_bytes());
+    assert_eq!(answer, "{\"error\":\"bad_request\"}\n");
+    assert_eq!(
+        running.log_text().lines().count(),
+        1,
+        "only the signature is logged"
+    );
+}
+
+#[test]
 fn logs_every_signature() {
     let clock = TestClock::new();
     let running = start(clock.clone());
@@ -274,13 +330,14 @@ fn logs_every_signature() {
     assert_eq!(
         lines,
         [
+            // Ruling Z20-8: the edition (or the notice's kind) and `act` too.
             format!(
-                "2026-12-02T03:00:00Z licence {} {}",
+                "2026-12-02T03:00:00Z licence {} standard 41 {}",
                 key().as_str(),
                 sha256_hex(&licence)
             ),
             format!(
-                "2026-12-02T03:01:01Z notice {} {}",
+                "2026-12-02T03:01:01Z notice {} moved 41 {}",
                 key().as_str(),
                 sha256_hex(&notice)
             ),
@@ -313,17 +370,181 @@ fn refuses_the_121st_in_an_hour() {
     }
     assert_eq!(HOURLY_CAP, 120);
 
-    // The 121st within the hour is refused and logged once, without the payload.
+    // The 121st within the hour is refused and logged once, without the payload, with the count
+    // of refusals since the last such line.
     assert!(matches!(client.sign(&payload), Err(SignerError::Busy)));
     let log = running.log_text();
     assert_eq!(log.lines().count(), HOURLY_CAP + 1);
     let last = log.lines().last().unwrap();
-    assert!(last.ends_with(" refused busy"), "{last}");
+    assert_eq!(last, "2026-12-02T03:30:00Z refused busy 1");
 
     // An hour after the first signature, one place is free again, and only one.
     clock.advance(Duration::from_secs(30 * 60));
     client.sign(&payload).unwrap();
     assert!(matches!(client.sign(&payload), Err(SignerError::Busy)));
+}
+
+#[test]
+fn a_refused_payload_takes_no_place_under_the_cap() {
+    let running = start(TestClock::new());
+    let client = running.client();
+    let payload = licence_bytes();
+    let other_kid = serde_json::to_vec(&licence(2)).unwrap();
+
+    for _ in 1..HOURLY_CAP {
+        client.sign(&payload).unwrap();
+    }
+    for _ in 0..5 {
+        assert!(matches!(
+            client.sign(&other_kid),
+            Err(SignerError::Refused(_))
+        ));
+        assert!(matches!(client.sign(b"{}"), Err(SignerError::Refused(_))));
+    }
+
+    // The 120th signature still has its place; the 121st does not.
+    client.sign(&payload).unwrap();
+    assert!(matches!(client.sign(&payload), Err(SignerError::Busy)));
+}
+
+#[test]
+fn refused_busy_lines_come_at_most_once_a_minute_with_their_count() {
+    let clock = TestClock::new();
+    let running = start(clock.clone());
+    let client = running.client();
+    let payload = licence_bytes();
+    for _ in 0..HOURLY_CAP {
+        client.sign(&payload).unwrap();
+    }
+    let busy = || assert!(matches!(client.sign(&payload), Err(SignerError::Busy)));
+    let lines = || {
+        running
+            .log_text()
+            .lines()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+    };
+
+    // The first refusal is logged at once.
+    busy();
+    assert_eq!(lines().len(), HOURLY_CAP + 1);
+    assert_eq!(lines()[HOURLY_CAP], "2026-12-02T03:00:00Z refused busy 1");
+
+    // Within the minute the refusals are counted, not logged.
+    busy();
+    busy();
+    clock.advance(Duration::from_secs(59));
+    busy();
+    assert_eq!(lines().len(), HOURLY_CAP + 1);
+
+    // A minute after the last line, the next refusal logs the four since it.
+    clock.advance(Duration::from_secs(1));
+    busy();
+    assert_eq!(lines().len(), HOURLY_CAP + 2);
+    assert_eq!(
+        lines()[HOURLY_CAP + 1],
+        "2026-12-02T03:01:00Z refused busy 4"
+    );
+}
+
+#[test]
+fn a_line_still_incomplete_at_the_deadline_is_dropped_unanswered() {
+    let running = start_with(ServeLimits {
+        line_deadline: Duration::from_secs(1),
+        max_connections: 32,
+    });
+    let line = request_line(&licence_bytes());
+    let bytes = line.as_bytes();
+
+    // Each piece comes well within the deadline of the one before, but the whole line takes
+    // longer than the deadline: one deadline for the line, not one per read.
+    let mut stream = UnixStream::connect(&running.socket).unwrap();
+    let pieces = bytes.chunks(bytes.len().div_ceil(5));
+    for piece in pieces {
+        // The signer may already have closed: a failed write is part of what is tested.
+        let _ = stream.write_all(piece);
+        std::thread::sleep(Duration::from_millis(400));
+    }
+
+    let answer = read_all(&mut stream);
+    assert!(!answer.contains("signature"), "{answer}");
+    assert_eq!(running.log_text(), "", "nothing was signed");
+
+    // A line sent at once is still answered.
+    let answer = running.raw(bytes);
+    assert!(answer.starts_with("{\"signature\":\""), "{answer}");
+}
+
+#[test]
+fn connections_beyond_the_cap_are_closed_at_once() {
+    let running = start_with(ServeLimits {
+        line_deadline: Duration::from_secs(3),
+        max_connections: 2,
+    });
+    let line = request_line(&licence_bytes());
+
+    // Two connections that send nothing hold both places until the deadline.
+    let idle: Vec<UnixStream> = (0..2)
+        .map(|_| UnixStream::connect(&running.socket).unwrap())
+        .collect();
+    std::thread::sleep(Duration::from_millis(300));
+
+    let started = Instant::now();
+    let mut third = UnixStream::connect(&running.socket).unwrap();
+    let _ = third.write_all(line.as_bytes());
+    let answer = read_all(&mut third);
+    assert_eq!(answer, "", "closed without an answer");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "closed at once, not at the deadline: {:?}",
+        started.elapsed()
+    );
+    assert_eq!(running.log_text(), "");
+
+    // Once the idle clients go, their places are free again.
+    drop(idle);
+    let signed = (0..30).any(|_| {
+        std::thread::sleep(Duration::from_millis(100));
+        let mut stream = UnixStream::connect(&running.socket).unwrap();
+        let _ = stream.write_all(line.as_bytes());
+        read_all(&mut stream).starts_with("{\"signature\":\"")
+    });
+    assert!(signed, "a place came free");
+}
+
+/// A log the test can make fail, holding its lines in memory.
+#[derive(Clone, Default)]
+struct SwitchLog {
+    failing: Arc<AtomicBool>,
+    lines: Arc<Mutex<Vec<String>>>,
+}
+
+impl SignatureLog for SwitchLog {
+    fn append(&mut self, line: &str) -> io::Result<()> {
+        if self.failing.load(Ordering::SeqCst) {
+            return Err(io::Error::other("disk full"));
+        }
+        self.lines.lock().unwrap().push(line.to_owned());
+        Ok(())
+    }
+}
+
+#[test]
+fn no_log_line_no_signature() {
+    let log = SwitchLog::default();
+    log.failing.store(true, Ordering::SeqCst);
+    let service = SigningService::with_log(SEED, 1, Box::new(log.clone()), Arc::new(SystemClock));
+    let line = request_line(&licence_bytes());
+
+    let answer = service.answer(line.as_bytes());
+    assert_eq!(answer, b"{\"error\":\"log_failed\"}\n");
+    assert!(log.lines.lock().unwrap().is_empty());
+
+    // Once the log can be written, the same request is signed and logged.
+    log.failing.store(false, Ordering::SeqCst);
+    let answer = String::from_utf8(service.answer(line.as_bytes())).unwrap();
+    assert!(answer.starts_with("{\"signature\":\""), "{answer}");
+    assert_eq!(log.lines.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -356,6 +577,28 @@ fn bind_replaces_a_stale_socket_but_not_a_live_one() {
     let stale = running.dir.path().join("old");
     drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
     assert!(signer::bind(&stale).is_ok());
+}
+
+#[test]
+fn bind_leaves_a_socket_it_cannot_tell_is_stale() {
+    let dir = short_dir();
+    let socket = dir.path().join("s");
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    // Connecting fails with "permission denied", not "refused": nobody can tell whether a
+    // signer listens, so the file stays and the start fails (ruling Z20-2).
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o000)).unwrap();
+    assert_eq!(
+        UnixStream::connect(&socket).unwrap_err().kind(),
+        io::ErrorKind::PermissionDenied
+    );
+
+    let result = signer::bind(&socket);
+
+    assert!(result.is_err());
+    assert!(
+        std::fs::symlink_metadata(&socket).is_ok(),
+        "the file is still there"
+    );
 }
 
 #[test]

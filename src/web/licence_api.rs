@@ -11,6 +11,7 @@
 //! never a key, an `act` or a part; `app_version` is read and dropped.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::Json;
 use axum::Router;
@@ -34,7 +35,7 @@ use crate::licence::issue::{self, IssueError};
 use crate::licence::repo;
 use crate::licence::rules::Decision;
 use crate::licence::{ActivationRow, How, KeyRow};
-use crate::signer::{Clock, Signer};
+use crate::signer::{Clock, Signer, SignerError};
 
 /// The activation route.
 pub const ACTIVATE_PATH: &str = "/api/lisensi/aktivasi";
@@ -46,7 +47,9 @@ pub const STATUS_PATH: &str = "/api/lisensi/status";
 pub const MAX_BODY: usize = 4 * 1024;
 
 /// Signed answers allowed per licence key in [`SIGN_WINDOW`] (ruling Z22), so one key cannot
-/// spend the signer's hourly cap (ruling L14) for every other store.
+/// spend the signer's hourly cap (ruling L14) for every other store. The count is checked
+/// before anything is written or signed, and only a signature the signer returned counts
+/// (ruling Z24).
 pub const SIGNS_PER_KEY: usize = 6;
 
 /// The rolling window of [`SIGNS_PER_KEY`]: one hour.
@@ -284,8 +287,12 @@ async fn activation(
     fp: [String; 2],
 ) -> Result<Answer, ErrorCode> {
     let now = issue::utc_second(state.licence.clock.now_utc());
+    let signs = Arc::clone(&state.licence.signs);
+    let instant = state.licence.clock.now();
     let step = database(&state.db, "licence activation", move |conn| {
-        activation_step(conn, &key, &fp, now)
+        activation_step(conn, &key, &fp, now, |key_id| {
+            may_sign(&signs, key_id, instant)
+        })
     })
     .await?;
     match step {
@@ -300,13 +307,15 @@ async fn activation(
     }
 }
 
-/// One `Immediate` transaction: the key, its block, [`repo::activate`], and the activation as
-/// stored. Committed before anything is signed; a refusal writes nothing.
+/// One `Immediate` transaction: the key, its block, the key's count of signed answers
+/// (`may_sign`, ruling Z24), [`repo::activate`], and the activation as stored. Committed before
+/// anything is signed; a refusal writes nothing, so a key at its count moves nothing.
 fn activation_step(
     conn: &mut Connection,
     key: &LicenceKey,
     fp: &[String; 2],
     now: OffsetDateTime,
+    may_sign: impl FnOnce(i64) -> bool,
 ) -> rusqlite::Result<ActivationStep> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let Some(key) = repo::find_key(&tx, key)? else {
@@ -314,6 +323,9 @@ fn activation_step(
     };
     if key.blocked_at.is_some() {
         return Ok(ActivationStep::Refused(ErrorCode::Blocked));
+    }
+    if !may_sign(key.id) {
+        return Ok(ActivationStep::Refused(ErrorCode::Busy));
     }
     let activated = repo::activate(&tx, key.id, fp, How::Online, false, now)?;
     let step = match (activated.decision, activated.act) {
@@ -366,9 +378,13 @@ async fn status_check(
         status_step(conn, &key, act, &sent)
     })
     .await?;
+    let signs_left = |key_id| may_sign(&state.licence.signs, key_id, state.licence.clock.now());
     match step {
         StatusStep::Refused(code) => Err(code),
         StatusStep::Active => Ok(Answer::Active { licence: None }),
+        StatusStep::Notice { key, .. } | StatusStep::Refresh { key, .. } if !signs_left(key.id) => {
+            Err(ErrorCode::Busy)
+        }
         StatusStep::Notice { kind, key, act, at } => {
             let notice = signed(state, key.id, "notice", move |signer, public_key| {
                 issue::signed_notice(signer, public_key, kind, &key, act, at)
@@ -504,10 +520,41 @@ where
     })
 }
 
+/// Whether the key `key_id` may have one more signed answer at `now`: fewer than
+/// [`SIGNS_PER_KEY`] in the last [`SIGN_WINDOW`] (ruling Z22). Counts nothing; beyond the count
+/// the answer is `busy` and the signer is not asked.
+fn may_sign(signs: &WindowCounter<i64>, key_id: i64, now: Instant) -> bool {
+    let allowed = signs.check(key_id, now);
+    if !allowed {
+        tracing::warn!(
+            result = "busy",
+            "the key is over its hourly count of signed answers"
+        );
+    }
+    allowed
+}
+
+/// The API's signer for one key: every signature the signer returns is counted against the
+/// key (ruling Z24), also one whose verification then fails, since the signer's cap was spent.
+struct CountingSigner {
+    signer: Arc<dyn Signer>,
+    signs: Arc<WindowCounter<i64>>,
+    clock: Arc<dyn Clock>,
+    key_id: i64,
+}
+
+impl Signer for CountingSigner {
+    fn sign(&self, payload: &[u8]) -> Result<[u8; 64], SignerError> {
+        let signature = self.signer.sign(payload)?;
+        self.signs.record(self.key_id, self.clock.now());
+        Ok(signature)
+    }
+}
+
 /// Runs `f` with the signer and the public key of `kid` 1 on a blocking thread, outside any
-/// database lock; a failure is logged and answered `busy` (rulings L11, Z21). The key `key_id`
-/// may have [`SIGNS_PER_KEY`] signed answers in any [`SIGN_WINDOW`]; beyond that the answer is
-/// `busy` and the signer is not asked (ruling Z22).
+/// database lock; a failure is logged and answered `busy` (rulings L11, Z21). A signature the
+/// signer returns counts against the key `key_id` ([`CountingSigner`]); the caller has checked
+/// the count with [`may_sign`] before anything was written or signed.
 async fn signed<F>(
     state: &AppState,
     key_id: i64,
@@ -517,16 +564,14 @@ async fn signed<F>(
 where
     F: FnOnce(&dyn Signer, &[u8; 32]) -> Result<String, IssueError> + Send + 'static,
 {
-    if !state.licence.signs.allow(key_id, state.licence.clock.now()) {
-        tracing::warn!(
-            result = "busy",
-            "the key is over its hourly count of signed answers"
-        );
-        return Err(ErrorCode::Busy);
-    }
-    let signer = Arc::clone(&state.licence.signer);
+    let signer = CountingSigner {
+        signer: Arc::clone(&state.licence.signer),
+        signs: Arc::clone(&state.licence.signs),
+        clock: Arc::clone(&state.licence.clock),
+        key_id,
+    };
     let public_key = state.config.licence_public_key;
-    match tokio::task::spawn_blocking(move || f(signer.as_ref(), &public_key)).await {
+    match tokio::task::spawn_blocking(move || f(&signer, &public_key)).await {
         Ok(Ok(text)) => Ok(text),
         Ok(Err(error)) => {
             tracing::error!(%error, "cannot sign the {what}");

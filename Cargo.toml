@@ -4,6 +4,9 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 description = "Website and licence service for SistemTokoBangunan"
+# Two binaries: `cargo run -- …` runs the website's (ruling Z26); the signer is
+# `cargo run --bin stb-signer -- …`.
+default-run = "stb-web"
 
 [lib]
 name = "stb_web"

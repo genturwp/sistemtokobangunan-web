@@ -41,7 +41,28 @@ Do not deploy publicly until the owner has:
 ## 1. Build the binaries for Linux x86-64
 
 The release binaries must be **Linux x86-64** builds. We develop on macOS, and a macOS build
-does not run on the server. One build gives both `stb-web` and `stb-signer`. Either:
+does not run on the server. One build gives both `stb-web` and `stb-signer`.
+
+**The build needs the app repository beside this one.** The licence formats come from the
+app's `crates/licence`, taken by path (`stb-licence = { path = "../app/crates/licence" }` in
+`Cargo.toml`, ADR-0101 §1), and that crate inherits its settings from the app's workspace. So
+`../app` must be a checkout of the app repository, and `--locked` does not pin it: the build
+compiles whatever `../app` has checked out, including the signer's payload checks and the
+payload format. Before every release build, check that `../app` is on `main` at the merged
+licence crate (`3269b43` or later), with nothing changed:
+
+```sh
+git -C ../app fetch origin
+git -C ../app switch main && git -C ../app pull --ff-only
+git -C ../app status --porcelain                 # expect: nothing
+git -C ../app merge-base --is-ancestor 3269b43 HEAD && echo ok   # expect: ok
+git -C ../app rev-parse HEAD                     # write this commit in the deploy log
+```
+
+If `status --porcelain` prints anything, or `../app` is on a feature branch, stop: the build
+would ship unmerged licence code.
+
+Then either:
 
 - **cross-compile** from macOS with [cargo-zigbuild](https://github.com/rust-cross/cargo-zigbuild)
   (needs `zig` and `rustup target add x86_64-unknown-linux-gnu`). This built the release
@@ -55,7 +76,9 @@ does not run on the server. One build gives both `stb-web` and `stb-signer`. Eit
 
 - or **build on the server** (or any x86-64 Linux machine): install Rust with
   [rustup](https://rustup.rs) and a C compiler (SQLite is compiled in; on Debian/Ubuntu
-  `apt install build-essential`), copy the repository there, then
+  `apt install build-essential`), copy **both repositories side by side** there (the web
+  repository as `web/` and the app repository, checked as above, as `app/` in the same
+  folder), then, in `web/`:
 
   ```sh
   cargo build --release --locked  # gives target/release/stb-web and target/release/stb-signer
@@ -207,14 +230,27 @@ sudo -u nobody python3 -c 'import socket; s = socket.socket(socket.AF_UNIX); s.c
                                  # expect: PermissionError
 ```
 
-A connection that sends nothing is closed by the signer without signing or logging. If the
+A connection that has not sent its whole request line within 5 seconds is closed by the signer
+without signing or logging, and it serves at most 32 connections at once (one more is closed at
+once), so a stuck or hostile client in group `stb` cannot hold it. If the
 sandboxed check fails with `Read-only file system`, add `ReadWritePaths=/run/stb-signer` to
 `stb-web.service` (the directory's mode still keeps `stb` from creating or removing files
 there). `systemd-analyze security stb-signer` shows how exposed the unit is.
 
-**The signer's log** `/var/lib/stb-signer/signatures.log` gets one line per signature (time,
-kind, key, SHA-256 of the payload; never the payload or the seed), about 130 bytes, and at most
-120 signatures an hour: a few MB a year at most. It is the record of what was signed, so keep
+**The signer's log** `/var/lib/stb-signer/signatures.log` gets one line per signature, never
+the payload or the seed: UTC time, `licence` or `notice`, the key, the licence's edition
+(`lite`, `standard`, `pro`) or the notice's kind (`moved`, `blocked`), the `act`, and the
+SHA-256 of the payload:
+
+```text
+2026-12-02T03:00:00Z licence STB-0C1G6-0R30C-1G60R-30C1H standard 41 9b92298b…
+2026-12-02T03:01:01Z notice STB-0C1G6-0R30C-1G60R-30C1H moved 41 547dfe06…
+```
+
+Beyond 120 signatures in an hour the signer refuses, and logs `<time> refused busy <n>` at most
+once a minute, `<n>` being the refusals since the last such line (refusals after the last line
+of a burst show up in the next one). A line is about 140 bytes and there are at most 120
+signatures an hour: a few MB a year at most. It is the record of what was signed, so keep
 it. If it ever needs rotating, rotate it yearly and restart the signer (it keeps the file open
 and opens a new one at start), for example `/etc/logrotate.d/stb-signer`:
 
@@ -295,8 +331,10 @@ The next morning, `journalctl -t stb-web-backup` shows the night's run.
 **Off-site copy: the owner's step.** The backups sit on the same VPS as the database, so they
 do not survive losing the server. The owner copies `/var/backups/stb-web/` off the server
 regularly (for example a daily `scp`/`rsync` pull to another machine, or the VPS provider's
-snapshot or object storage). The backups hold leads' names, WhatsApp numbers and emails:
-keep the off-site copy private.
+snapshot or object storage). The backups hold leads' names, WhatsApp numbers and emails, and
+since the licence release also every **licence key** (a key is a bearer secret: whoever holds it
+can activate it and move it off the store's PC) with its buyer's name and WhatsApp number: keep
+the off-site copy private, as private as the password manager.
 
 ## 8. Live check
 
@@ -484,7 +522,8 @@ works, but loses sign-ups and keys made since. Leave `/etc/stb-signer/licence-ke
 Set `BACKUP` to the file to restore, then run the block as one command. It runs under
 `sudo sh -e`, so it stops at the first failing step. It checks the backup exists before
 touching anything, stops the service, moves the live `stb.db` and its `-wal` and `-shm` files
-aside under a timestamped name (nothing is deleted), installs the backup and starts the service.
+aside under a timestamped name (nothing is deleted) and installs the backup. **It leaves
+`stb-web` stopped**: the licence steps below come first.
 
 ```sh
 BACKUP=/var/backups/stb-web/stb-YYYYMMDD.db
@@ -498,14 +537,79 @@ sudo sh -e -c '
   if [ -e "$dir/stb.db-wal" ]; then mv "$dir/stb.db-wal" "$aside-wal"; fi
   if [ -e "$dir/stb.db-shm" ]; then mv "$dir/stb.db-shm" "$aside-shm"; fi
   install -o stb -g stb -m 0640 "$backup" "$dir/stb.db"
-  systemctl start stb-web
-  echo "restored $backup; old files kept as $aside*"
+  echo "installed $backup; old files kept as $aside*; stb-web is stopped"
 ' restore "$BACKUP"
-curl -s http://127.0.0.1:8080/healthz         # expect: ok
 ```
 
 If the block stops part-way, the service stays stopped and the old files are wherever the
 last successful step left them (still `stb.db*`, or moved to `stb.db.broken-<time>*`); move
-them back or finish the steps by hand, then start the service. The moved files keep SQLite's
-naming (`<name>`, `<name>-wal`), so `sqlite3` opens the old database with its WAL. Sign-ups
-made after that backup are lost unless they are still in the `stb.db.broken-<time>` files.
+them back or finish the steps by hand. The moved files keep SQLite's naming (`<name>`,
+`<name>-wal`), so `sqlite3` opens the old database with its WAL. **Keep the set-aside
+`stb.db.broken-<time>*` files**: sign-ups and licence changes made after the backup exist only
+there.
+
+### Licence state, before starting again
+
+A restore takes the licence tables back to the backup, and some of what it loses does harm in
+the field:
+
+- **keys created since:** a store that paid gets `unknown_key` when it activates;
+- **moves and revocations since:** the old PC is active again and the new PC's `act` is unknown,
+  so two PCs run on one licence and the old one is never told it moved;
+- **blocks since:** a refunded key works again;
+- **the `act` counter:** SQLite's `sqlite_sequence` goes back with the file, so new activations
+  would get `act` numbers already inside licences in the field, and a later moved notice could
+  reach a PC that was never the one revoked.
+
+With `stb-web` still stopped (the licence commands work on the file; they need only
+`STB_DATABASE_PATH`, and `sudo -u stb sh -c 'set -a && . /etc/stb-web/env && set +a && …'` as in
+step 7 gives it):
+
+1. **Raise the `act` counter** above the highest `act` in the set-aside file, so no number is
+   given twice. `ASIDE` is the name the block printed:
+
+   ```sh
+   ASIDE=/var/lib/stb-web/stb.db.broken-YYYYMMDDHHMMSS
+   sudo -u stb sqlite3 /var/lib/stb-web/stb.db "
+     ATTACH '$ASIDE' AS aside;
+     INSERT INTO sqlite_sequence (name, seq)
+       SELECT 'activation', 0
+        WHERE NOT EXISTS (SELECT 1 FROM sqlite_sequence WHERE name = 'activation');
+     UPDATE sqlite_sequence
+        SET seq = max(seq,
+                      (SELECT coalesce(max(act), 0) FROM aside.activation),
+                      (SELECT coalesce(max(act), 0) FROM main.activation))
+      WHERE name = 'activation';
+     DETACH aside;
+     SELECT seq FROM sqlite_sequence WHERE name = 'activation';"
+   ```
+
+   It prints the new counter: at least the highest `act` in either file. If there is no
+   readable set-aside file (the server was lost), use the highest `act` in the signer's log
+   (`/var/lib/stb-signer/signatures.log`, the number after the edition or the notice's kind)
+   plus a margin: `UPDATE sqlite_sequence SET seq = <n> WHERE name = 'activation';`.
+2. **Re-apply blocks, keys and changes** the set-aside file has and the restored one lacks.
+   List both files' keys and activations
+   (`sudo -u stb sqlite3 <file> 'SELECT id, key, edition, update_until, blocked_at FROM licence_key ORDER BY id;'`
+   and `'SELECT act, key_id, part_a, part_b, activated_at, revoked_at, signed_at, how, counted FROM activation ORDER BY act;'`),
+   then `licence-block` each key blocked since, `licence-change` each changed one, and
+   `licence-create` each missing key (it makes a new key text: send the buyer the new key).
+3. **Re-apply moves.** No command records a move, so copy the missing `activation` rows (each
+   with its own `act`) and the `revoked_at` of the rows they replaced from the set-aside file
+   with `sqlite3`, by hand. A key created again in step 2 has a new `id`: its rows take that
+   `key_id`, and its old licences in the field carry the old key text, so those stores
+   activate again with the new key.
+
+The signer's log lists every key and `act` signed since the backup, which shows what steps 2
+and 3 must bring back. Then start the service:
+
+```sh
+sudo systemctl start stb-web
+curl -s http://127.0.0.1:8080/healthz         # expect: ok
+```
+
+A backup from before the licence release has no licence tables (and no counter); restore one
+only to roll back that release (above). Going forward again from it would start the counter at
+1, so apply migration 2 without serving first: any owner command applies pending migrations,
+for example `licence-show` with any key (it then reports the key unknown). Then run steps 1–3
+and only then start the new `stb-web`.
