@@ -873,6 +873,8 @@ dependencies = [
  "http-body-util",
  "rusqlite",
  "serde",
+ "serde_json",
+ "sha2",
  "stb-licence",
  "tempfile",
  "thiserror",
