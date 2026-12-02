@@ -6,6 +6,7 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -22,8 +23,8 @@ use stb_licence::{
 use stb_web::config::Config;
 use stb_web::db::Db;
 use stb_web::licence::{NewKey, repo};
-use stb_web::signer::{Clock, Signer, SocketSigner, TestSigner};
-use stb_web::web::licence_api::LicenceApi;
+use stb_web::signer::{Clock, Signer, SignerError, SocketSigner, TestSigner};
+use stb_web::web::licence_api::{LicenceApi, SIGNS_PER_KEY};
 use stb_web::web::{AppState, router};
 use time::macros::{date, datetime};
 use time::{Duration, OffsetDateTime};
@@ -699,7 +700,9 @@ async fn a_signature_that_does_not_open_with_the_public_key_is_busy() {
 #[tokio::test]
 async fn twenty_first_request_in_ten_minutes_is_429() {
     let api = api();
-    let body = || json!({"key": api.key.as_str(), "fp": pc("one"), "app_version": "1"});
+    // An unknown key: answered 200 without signing, so only the rate limit is in play.
+    let unknown = LicenceKey::from_random([9; 12]);
+    let body = || json!({"key": unknown.as_str(), "fp": pc("one"), "app_version": "1"});
     for i in 0..20 {
         let (status, _) = send(&api.app, ACTIVATE, body().to_string(), Some(CLIENT)).await;
         assert_eq!(status, StatusCode::OK, "request {i}");
@@ -743,7 +746,8 @@ async fn without_a_forwarded_address_the_peer_is_the_client() {
     let api = api();
     let peer: SocketAddr = "192.0.2.50:41234".parse().unwrap();
     let app = api.app.clone().layer(MockConnectInfo(peer));
-    let body = json!({"key": api.key.as_str(), "fp": pc("one"), "app_version": "1"});
+    let unknown = LicenceKey::from_random([9; 12]);
+    let body = json!({"key": unknown.as_str(), "fp": pc("one"), "app_version": "1"});
     for _ in 0..20 {
         let (status, _) = send(&app, ACTIVATE, body.to_string(), None).await;
         assert_eq!(status, StatusCode::OK);
@@ -752,4 +756,198 @@ async fn without_a_forwarded_address_the_peer_is_the_client() {
     assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
     let (status, _) = send(&app, ACTIVATE, body.to_string(), Some("192.0.2.51")).await;
     assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_key_change_does_not_refresh_a_pc_matching_no_part() {
+    let api = api();
+    let first = act(&api.activated(&pc("one")).await);
+    api.clock.advance(Duration::days(1));
+    repo::change_key(
+        &api.db.lock_blocking(),
+        api.key_id,
+        Some(LicenceEdition::Pro),
+        None,
+        T0 + Duration::days(1),
+    )
+    .unwrap();
+    api.clock.advance(Duration::days(1));
+
+    // Ruling Z22: a PC matching no stored part is not the same PC; nothing is signed or written.
+    let (status, answer) = api.status(first, &pc("clone")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(answer, json!({"result": "active"}));
+    let stored = repo::find_activation(&api.db.lock_blocking(), first)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.fp, pc("one"));
+    assert_eq!(stored.signed_at, Some(T0));
+
+    // The store's own PC still gets its upgrade.
+    let (_, answer) = api.status(first, &pc("one")).await;
+    assert_eq!(answer["result"], "active", "{answer}");
+    let licence = open_licence(&answer["licence"]);
+    assert_eq!(licence.edition, LicenceEdition::Pro);
+    assert_eq!(licence.fp, pc("one"));
+    assert_eq!(api.counts(), (0, 1, 1));
+}
+
+#[tokio::test]
+async fn a_change_in_the_same_second_as_the_signing_refreshes() {
+    let api = api();
+    let first = act(&api.activated(&pc("one")).await);
+    // The owner's command lands in the second the licence was signed (ruling Z23).
+    repo::change_key(
+        &api.db.lock_blocking(),
+        api.key_id,
+        Some(LicenceEdition::Pro),
+        None,
+        T0,
+    )
+    .unwrap();
+    api.clock.advance(Duration::days(1));
+    let (_, answer) = api.status(first, &pc("one")).await;
+    assert_eq!(answer["result"], "active", "{answer}");
+    assert_eq!(
+        open_licence(&answer["licence"]).edition,
+        LicenceEdition::Pro
+    );
+    let (_, answer) = api.status(first, &pc("one")).await;
+    assert_eq!(answer, json!({"result": "active"}), "signed once");
+}
+
+#[tokio::test]
+async fn a_revoked_act_on_a_blocked_key_gets_moved() {
+    let api = api();
+    let old = act(&api.activated(&pc("one")).await);
+    api.clock.advance(Duration::days(1));
+    let new = act(&api.activated(&pc("two")).await);
+    api.clock.advance(Duration::days(1));
+    repo::block_key(&api.db.lock_blocking(), api.key_id, T0 + Duration::days(2)).unwrap();
+
+    let (_, answer) = api.status(old, &pc("one")).await;
+    assert_eq!(answer["result"], "moved", "{answer}");
+    let notice = open_notice(&answer["notice"]);
+    assert_eq!(notice.kind, NoticeKind::Moved);
+    assert_eq!(notice.at, T0 + Duration::days(1));
+
+    let (_, answer) = api.status(new, &pc("two")).await;
+    assert_eq!(answer["result"], "blocked", "{answer}");
+}
+
+/// Signs with the test seed, and while signing for the first time changes the key's edition,
+/// as the owner's command could at that moment.
+struct ChangingSigner {
+    db: Db,
+    key_id: i64,
+    at: OffsetDateTime,
+    calls: AtomicUsize,
+}
+
+impl Signer for ChangingSigner {
+    fn sign(&self, payload: &[u8]) -> Result<[u8; 64], SignerError> {
+        if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+            repo::change_key(
+                &self.db.lock_blocking(),
+                self.key_id,
+                Some(LicenceEdition::Pro),
+                None,
+                self.at,
+            )
+            .unwrap();
+        }
+        TestSigner { seed: SEED }.sign(payload)
+    }
+}
+
+#[tokio::test]
+async fn a_change_while_signing_is_busy_and_given_on_the_next_check() {
+    let api = api();
+    let first = act(&api.activated(&pc("one")).await);
+    api.clock.advance(Duration::days(1));
+    let changed = [pc("one")[0].clone(), pc("new-disk")[1].clone()];
+    let changing = api.with_signer(Arc::new(ChangingSigner {
+        db: api.db.clone(),
+        key_id: api.key_id,
+        at: T0 + Duration::days(1),
+        calls: AtomicUsize::new(0),
+    }));
+
+    let body = json!({"key": api.key.as_str(), "act": first, "fp": changed,
+                      "app_version": "1.0.0"});
+    let (status, answer) = send(&changing, STATUS, body.to_string(), Some(CLIENT)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(answer, error("busy"));
+    let stored = repo::find_activation(&api.db.lock_blocking(), first)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.fp, pc("one"), "nothing marked for the old state");
+    assert_eq!(stored.signed_at, Some(T0));
+
+    api.clock.advance(Duration::days(1));
+    let (_, answer) = api.status(first, &changed).await;
+    assert_eq!(answer["result"], "active", "{answer}");
+    let licence = open_licence(&answer["licence"]);
+    assert_eq!(licence.edition, LicenceEdition::Pro);
+    assert_eq!(licence.fp, changed);
+}
+
+/// Counts the payloads it is asked to sign.
+struct CountingSigner(AtomicUsize);
+
+impl Signer for CountingSigner {
+    fn sign(&self, payload: &[u8]) -> Result<[u8; 64], SignerError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        TestSigner { seed: SEED }.sign(payload)
+    }
+}
+
+#[tokio::test]
+async fn the_seventh_signed_answer_for_a_key_in_an_hour_is_busy() {
+    let api = api();
+    let counting = Arc::new(CountingSigner(AtomicUsize::new(0)));
+    let app = api.with_signer(Arc::clone(&counting) as Arc<dyn Signer>);
+    let body = json!({"key": api.key.as_str(), "fp": pc("one"), "app_version": "1"});
+    assert_eq!(SIGNS_PER_KEY, 6);
+    for i in 0..6 {
+        let (status, answer) = send(&app, ACTIVATE, body.to_string(), Some(CLIENT)).await;
+        assert_eq!(status, StatusCode::OK, "answer {i}: {answer}");
+        api.clock.advance(Duration::minutes(5));
+    }
+    // The seventh within the hour: refused before the signer is asked.
+    let (status, answer) = send(&app, ACTIVATE, body.to_string(), Some(CLIENT)).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(answer, error("busy"));
+    assert_eq!(
+        counting.0.load(Ordering::SeqCst),
+        6,
+        "the signer was not asked"
+    );
+
+    // Another key is not held back.
+    let other = LicenceKey::from_random([6; 12]);
+    repo::create_key(
+        &api.db.lock_blocking(),
+        &NewKey {
+            key: other.clone(),
+            buyer_name: None,
+            whatsapp: None,
+            store_name: "TB Lain".into(),
+            edition: LicenceEdition::Lite,
+            update_until: date!(2028 - 01 - 04),
+            note: None,
+        },
+        T0,
+    )
+    .unwrap();
+    let other_body = json!({"key": other.as_str(), "fp": pc("other"), "app_version": "1"});
+    let (status, answer) = send(&app, ACTIVATE, other_body.to_string(), Some(CLIENT)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["result"], "licence");
+
+    // An hour after the first signed answer, the key signs again.
+    api.clock.advance(Duration::minutes(30));
+    let (status, answer) = send(&app, ACTIVATE, body.to_string(), Some(CLIENT)).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["result"], "licence");
 }

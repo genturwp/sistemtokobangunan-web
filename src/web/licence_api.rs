@@ -28,7 +28,7 @@ use stb_licence::{LicenceKey, NoticeKind, is_fingerprint_part};
 use time::OffsetDateTime;
 
 use super::AppState;
-use super::rate_limit::{self, RateLimiter};
+use super::rate_limit::{self, RateLimiter, WindowCounter};
 use crate::db::Db;
 use crate::licence::issue::{self, IssueError};
 use crate::licence::repo;
@@ -45,24 +45,41 @@ pub const STATUS_PATH: &str = "/api/lisensi/status";
 /// The largest request body read; a request is about 150 bytes.
 pub const MAX_BODY: usize = 4 * 1024;
 
-/// What the licence API adds to the state: who signs, the clock, and the rate limit.
+/// Signed answers allowed per licence key in [`SIGN_WINDOW`] (ruling Z22), so one key cannot
+/// spend the signer's hourly cap (ruling L14) for every other store.
+pub const SIGNS_PER_KEY: usize = 6;
+
+/// The rolling window of [`SIGNS_PER_KEY`]: one hour.
+pub const SIGN_WINDOW: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// The most keys the per-key count holds at once.
+pub const MAX_SIGNING_KEYS: usize = 10_000;
+
+/// What the licence API adds to the state: who signs, the clock, and the two limits.
 #[derive(Clone)]
 pub struct LicenceApi {
     /// `stb-signer` behind its socket in production ([`crate::signer::SocketSigner`]).
     pub signer: Arc<dyn Signer>,
-    /// The time written into licences, notices and rows, and the rate limit's instant.
+    /// The time written into licences, notices and rows, and the limits' instant.
     pub clock: Arc<dyn Clock>,
     /// The per-client request count (ruling L13).
     pub limiter: Arc<RateLimiter>,
+    /// The per-key count of signed answers, by `licence_key.id` (ruling Z22).
+    pub signs: Arc<WindowCounter<i64>>,
 }
 
 impl LicenceApi {
-    /// The API signing with `signer`, at `clock`'s time, with the rate limit of ruling L13.
+    /// The API signing with `signer`, at `clock`'s time, with the limits of rulings L13 and Z22.
     pub fn new(signer: Arc<dyn Signer>, clock: Arc<dyn Clock>) -> LicenceApi {
         LicenceApi {
             signer,
             clock,
             limiter: Arc::new(RateLimiter::default()),
+            signs: Arc::new(WindowCounter::new(
+                SIGNS_PER_KEY,
+                SIGN_WINDOW,
+                MAX_SIGNING_KEYS,
+            )),
         }
     }
 }
@@ -194,11 +211,11 @@ pub async fn activate(
     respond("licence activation", answer)
 }
 
-/// `POST /api/lisensi/status`: the daily check (ADR-0104; ruling L12). Answers `active` (with a
-/// newly signed licence when the key changed after the activation was last signed, or one of
-/// the PC's parts changed while another still matches), a `moved` notice for a revoked `act`, a
-/// `blocked` notice for a blocked key, or `unknown_key`, `bad_request`, `unreadable_pc`. It
-/// never records, revokes or counts an activation.
+/// `POST /api/lisensi/status`: the daily check (ADR-0104; rulings L12, Z22). Answers `active`
+/// (with a newly signed licence when a sent part equals the stored one and either the key
+/// changed at or after the activation's last signing or another sent part differs), a `moved`
+/// notice for a revoked `act`, a `blocked` notice for a blocked key, or `unknown_key`,
+/// `bad_request`, `unreadable_pc`. It never records, revokes or counts an activation.
 pub async fn status(
     State(state): State<AppState>,
     body: Result<Bytes, BytesRejection>,
@@ -274,7 +291,7 @@ async fn activation(
     match step {
         ActivationStep::Refused(code) => Err(code),
         ActivationStep::Sign { key, activation } => {
-            let licence = signed(state, "licence", move |signer, public_key| {
+            let licence = signed(state, key.id, "licence", move |signer, public_key| {
                 issue::signed_licence(signer, public_key, &key, &activation, now)
             })
             .await?;
@@ -353,7 +370,7 @@ async fn status_check(
         StatusStep::Refused(code) => Err(code),
         StatusStep::Active => Ok(Answer::Active { licence: None }),
         StatusStep::Notice { kind, key, act, at } => {
-            let notice = signed(state, "notice", move |signer, public_key| {
+            let notice = signed(state, key.id, "notice", move |signer, public_key| {
                 issue::signed_notice(signer, public_key, kind, &key, act, at)
             })
             .await?;
@@ -368,7 +385,7 @@ async fn status_check(
             refreshed,
         } => {
             let (signed_key, signed_activation) = (key.clone(), refreshed.clone());
-            let licence = signed(state, "licence", move |signer, public_key| {
+            let licence = signed(state, key.id, "licence", move |signer, public_key| {
                 issue::signed_licence(signer, public_key, &signed_key, &signed_activation, now)
             })
             .await?;
@@ -417,14 +434,18 @@ fn status_step(
             at,
         });
     }
+    // Ruling Z22: only the same PC (a sent part equal to the stored one, ADR-0105 §2) is ever
+    // re-signed; a PC matching no stored part gets `active` and the activation stays as it is.
+    // A change in the same second as the last signing counts (ruling Z23): the stored times
+    // are whole seconds.
     let changed_since_signed = match (key.changed_at, stored.signed_at) {
-        (Some(changed), Some(signed)) => changed > signed,
+        (Some(changed), Some(signed)) => changed >= signed,
         (Some(_), None) => true,
         (None, _) => false,
     };
     let part_changed = (0..2).any(|i| !sent[i].is_empty() && sent[i] != stored.fp[i]);
     let part_same = (0..2).any(|i| !sent[i].is_empty() && sent[i] == stored.fp[i]);
-    if changed_since_signed || (part_changed && part_same) {
+    if part_same && (changed_since_signed || part_changed) {
         let mut refreshed = stored.clone();
         refreshed.fp = parts_after_signing(&stored.fp, sent);
         Ok(StatusStep::Refresh {
@@ -484,11 +505,25 @@ where
 }
 
 /// Runs `f` with the signer and the public key of `kid` 1 on a blocking thread, outside any
-/// database lock; a failure is logged and answered `busy` (rulings L11, Z21).
-async fn signed<F>(state: &AppState, what: &'static str, f: F) -> Result<String, ErrorCode>
+/// database lock; a failure is logged and answered `busy` (rulings L11, Z21). The key `key_id`
+/// may have [`SIGNS_PER_KEY`] signed answers in any [`SIGN_WINDOW`]; beyond that the answer is
+/// `busy` and the signer is not asked (ruling Z22).
+async fn signed<F>(
+    state: &AppState,
+    key_id: i64,
+    what: &'static str,
+    f: F,
+) -> Result<String, ErrorCode>
 where
     F: FnOnce(&dyn Signer, &[u8; 32]) -> Result<String, IssueError> + Send + 'static,
 {
+    if !state.licence.signs.allow(key_id, state.licence.clock.now()) {
+        tracing::warn!(
+            result = "busy",
+            "the key is over its hourly count of signed answers"
+        );
+        return Err(ErrorCode::Busy);
+    }
     let signer = Arc::clone(&state.licence.signer);
     let public_key = state.config.licence_public_key;
     match tokio::task::spawn_blocking(move || f(signer.as_ref(), &public_key)).await {

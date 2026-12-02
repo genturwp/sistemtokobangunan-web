@@ -194,8 +194,10 @@ fn check(payload: &[u8], kid: u8) -> Result<Checked, Refusal> {
     Ok(Checked { kind, key })
 }
 
-/// The signer's clock: UTC for the log, a monotonic instant for the rolling hour (so changing
-/// the server's wall clock neither frees nor blocks places). Tests inject their own.
+/// A clock: UTC for what is written (the signer's log; the licence API's payloads and rows), a
+/// monotonic instant for rolling windows (the signer's hourly cap; the API's rate limit and
+/// per-key count), so changing the server's wall clock neither frees nor blocks places. Tests
+/// inject their own.
 pub trait Clock: Send + Sync {
     /// The time written in the log.
     fn now_utc(&self) -> OffsetDateTime;

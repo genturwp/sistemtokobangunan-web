@@ -3,11 +3,12 @@
 //!
 //! The client is the last `X-Forwarded-For` entry, the one Caddy adds in front of `stb-web`, else
 //! the peer address. An IPv6 client counts by its /64 (one subscriber's network), so a client
-//! cannot pass the limit by walking its own addresses. The table of clients is bounded: when it
-//! is full, the clients with nothing left in the window are dropped, and if it is still full a
-//! new client is refused until places free up.
+//! cannot pass the limit by walking its own addresses. The table of clients is bounded
+//! ([`WindowCounter`]): when it is full, a new client takes the place of the least recently
+//! seen one.
 
 use std::collections::{HashMap, VecDeque};
+use std::hash::Hash;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -31,51 +32,52 @@ pub const WINDOW: Duration = Duration::from_secs(10 * 60);
 /// The most clients the table holds at once: 10 000 clients of 20 instants each are a few MB.
 pub const MAX_CLIENTS: usize = 10_000;
 
-/// Counts each client's requests in the rolling window.
+/// Counts what each key (a client, a licence key) did in a rolling window, holding at most a
+/// set number of keys. When the table is full and a new key comes, the keys with nothing left in
+/// the window are dropped; if it is still full, the least recently counted key is forgotten
+/// (its count starts again), so a flood of new keys never locks out anyone.
 #[derive(Debug)]
-pub struct RateLimiter {
+pub struct WindowCounter<K> {
     limit: usize,
     window: Duration,
-    max_clients: usize,
-    /// The instants of each client's allowed requests in the window, oldest first.
-    seen: Mutex<HashMap<IpAddr, VecDeque<Instant>>>,
+    max_keys: usize,
+    /// The instants of each key's allowed events in the window, oldest first.
+    seen: Mutex<HashMap<K, VecDeque<Instant>>>,
 }
 
-impl Default for RateLimiter {
-    /// The limit of ruling L13.
-    fn default() -> RateLimiter {
-        RateLimiter::new(LIMIT, WINDOW, MAX_CLIENTS)
-    }
-}
-
-impl RateLimiter {
-    /// A limiter allowing `limit` requests per client in any `window`, holding at most
-    /// `max_clients` clients.
-    pub fn new(limit: usize, window: Duration, max_clients: usize) -> RateLimiter {
-        RateLimiter {
+impl<K: Eq + Hash + Copy> WindowCounter<K> {
+    /// A counter allowing `limit` events per key in any `window`, holding at most `max_keys`
+    /// keys (at least one).
+    pub fn new(limit: usize, window: Duration, max_keys: usize) -> WindowCounter<K> {
+        WindowCounter {
             limit,
             window,
-            max_clients,
+            max_keys: max_keys.max(1),
             seen: Mutex::new(HashMap::new()),
         }
     }
 
-    /// Whether `client` may make a request at `now`; an allowed request is counted, a refused
+    /// Whether `key` may have one more event at `now`; an allowed event is counted, a refused
     /// one is not.
-    pub fn allow(&self, client: IpAddr, now: Instant) -> bool {
-        let client = bucket(client);
+    pub fn allow(&self, key: K, now: Instant) -> bool {
         let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
-        if !seen.contains_key(&client) && seen.len() >= self.max_clients {
+        if !seen.contains_key(&key) && seen.len() >= self.max_keys {
             seen.retain(|_, times| {
                 times
                     .back()
                     .is_some_and(|last| now.saturating_duration_since(*last) < self.window)
             });
-            if seen.len() >= self.max_clients {
-                return false;
+            if seen.len() >= self.max_keys {
+                let least_recent = seen
+                    .iter()
+                    .min_by_key(|(_, times)| times.back().copied())
+                    .map(|(key, _)| *key);
+                if let Some(least_recent) = least_recent {
+                    seen.remove(&least_recent);
+                }
             }
         }
-        let times = seen.entry(client).or_default();
+        let times = seen.entry(key).or_default();
         while times
             .front()
             .is_some_and(|first| now.saturating_duration_since(*first) >= self.window)
@@ -89,25 +91,67 @@ impl RateLimiter {
         true
     }
 
-    /// How many clients the table holds.
-    pub fn clients(&self) -> usize {
+    /// How many keys the table holds.
+    pub fn len(&self) -> usize {
         self.seen
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .len()
     }
+
+    /// Whether the table holds no key.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Counts each client's requests to the licence API (ruling L13).
+#[derive(Debug)]
+pub struct RateLimiter(WindowCounter<IpAddr>);
+
+impl Default for RateLimiter {
+    /// The limit of ruling L13.
+    fn default() -> RateLimiter {
+        RateLimiter::new(LIMIT, WINDOW, MAX_CLIENTS)
+    }
+}
+
+impl RateLimiter {
+    /// A limiter allowing `limit` requests per client in any `window`, holding at most
+    /// `max_clients` clients.
+    pub fn new(limit: usize, window: Duration, max_clients: usize) -> RateLimiter {
+        RateLimiter(WindowCounter::new(limit, window, max_clients))
+    }
+
+    /// Whether `client` may make a request at `now`; an allowed request is counted, a refused
+    /// one is not.
+    pub fn allow(&self, client: IpAddr, now: Instant) -> bool {
+        self.0.allow(bucket(client), now)
+    }
+
+    /// How many clients the table holds.
+    pub fn clients(&self) -> usize {
+        self.0.len()
+    }
 }
 
 /// The client of a request: the last `X-Forwarded-For` entry when it is an IP address, else
 /// `peer`.
+///
+/// A last entry that is not an IP address means the proxy is set up wrongly: it is logged as a
+/// warning (without the header's text) and the peer is counted instead.
 pub fn client_ip(headers: &HeaderMap, peer: Option<IpAddr>) -> Option<IpAddr> {
-    let forwarded = headers
-        .get_all("x-forwarded-for")
-        .iter()
-        .next_back()
-        .and_then(|value| value.to_str().ok())
+    let Some(last) = headers.get_all("x-forwarded-for").iter().next_back() else {
+        return peer;
+    };
+    let forwarded = last
+        .to_str()
+        .ok()
         .and_then(|value| value.rsplit(',').next())
         .and_then(|entry| entry.trim().parse::<IpAddr>().ok());
+    if forwarded.is_none() {
+        tracing::warn!("the last X-Forwarded-For entry is not an IP address; counting the peer");
+    }
     forwarded.or(peer)
 }
 
@@ -188,21 +232,41 @@ mod tests {
     }
 
     #[test]
-    fn a_full_table_drops_idle_clients_then_refuses_new_ones() {
+    fn a_full_table_drops_idle_clients_then_forgets_the_least_recent() {
         let limiter = RateLimiter::new(5, WINDOW, 3);
         let start = Instant::now();
-        assert!(limiter.allow(ip("192.0.2.1"), start));
-        assert!(limiter.allow(ip("192.0.2.2"), start + Duration::from_secs(60)));
-        assert!(limiter.allow(ip("192.0.2.3"), start + Duration::from_secs(120)));
-        // Full, and every client is still in its window: a new client is refused, a known one
-        // is not.
-        assert!(!limiter.allow(ip("192.0.2.4"), start + Duration::from_secs(180)));
-        assert!(limiter.allow(ip("192.0.2.1"), start + Duration::from_secs(180)));
+        let at = |seconds| start + Duration::from_secs(seconds);
+        assert!(limiter.allow(ip("192.0.2.1"), at(0)));
+        assert!(limiter.allow(ip("192.0.2.2"), at(60)));
+        assert!(limiter.allow(ip("192.0.2.3"), at(120)));
+        assert!(limiter.allow(ip("192.0.2.1"), at(150)));
+        // Full, every client in its window: the new client takes the place of 192.0.2.2, seen
+        // least recently (192.0.2.1 was seen again at 150).
+        assert!(limiter.allow(ip("192.0.2.4"), at(180)));
         assert_eq!(limiter.clients(), 3);
-        // Ten minutes after its last request 192.0.2.2 is idle and makes room.
-        let later = start + Duration::from_secs(60) + WINDOW;
-        assert!(limiter.allow(ip("192.0.2.4"), later));
+        // 192.0.2.2 was forgotten, so its count starts again; that pushes out 192.0.2.3.
+        for second in 181..186 {
+            assert!(limiter.allow(ip("192.0.2.2"), at(second)));
+        }
+        assert!(!limiter.allow(ip("192.0.2.2"), at(186)));
         assert_eq!(limiter.clients(), 3);
+        // 192.0.2.1 still has its two requests counted.
+        for second in 190..193 {
+            assert!(limiter.allow(ip("192.0.2.1"), at(second)));
+        }
+        assert!(!limiter.allow(ip("192.0.2.1"), at(193)));
+    }
+
+    #[test]
+    fn a_full_table_drops_every_idle_client_first() {
+        let counter: WindowCounter<i64> = WindowCounter::new(5, WINDOW, 3);
+        let start = Instant::now();
+        assert!(counter.allow(1, start));
+        assert!(counter.allow(2, start));
+        assert!(counter.allow(3, start + Duration::from_secs(300)));
+        // At 10 minutes keys 1 and 2 are idle: both go, key 3 stays.
+        assert!(counter.allow(4, start + WINDOW));
+        assert_eq!(counter.len(), 2);
     }
 
     #[test]
