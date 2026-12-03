@@ -379,6 +379,7 @@ stb licence-create --edition standard --store "TB Maju Jaya"
 stb licence-show STB-XXXXX-XXXXX-XXXXX-XXXXX
 stb licence-change STB-XXXXX-XXXXX-XXXXX-XXXXX --edition pro --update-until 2028-12-31
 stb licence-block STB-XXXXX-XXXXX-XXXXX-XXXXX         # a refund
+stb licence-unblock STB-XXXXX-XXXXX-XXXXX-XXXXX       # a block by mistake, or a refund reversed
 stb licence-sign-request XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XXXXX-XX /var/lib/stb-web/tb-maju.lic
 stb licence-open /var/lib/stb-web/tb-maju.lic        # checks a licence or notice text, prints it
 ```
@@ -391,6 +392,13 @@ there are kept in both; the example leaves them off. Keep them elsewhere, or acc
   (`act`, how, counted, times, parts) and the counted moves of the last 365 days. Times are UTC.
 - `licence-change` sets `changed_at`; the store gets the new licence at its next daily check or
   with *Perbarui lisensi*.
+- `licence-unblock` clears the block and sets `changed_at` (ADR-0108), and prints the block
+  time it cleared. The store stays read-only until its PC next asks: its next daily check, or
+  *Perbarui lisensi*, brings a newly signed licence, which lifts the lock (a licence issued
+  after the blocked notice wins, ADR-0104). A store that does not go online stays locked until
+  then, or until it imports a licence made with `licence-sign-request` from its request code
+  (the same PC counts nothing). A key that is not blocked prints `not blocked; nothing
+  changed` and changes nothing.
 - `licence-open <file>` opens a licence or notice text with `STB_LICENCE_PUBLIC_KEY`, as the app
   does, and prints its fields (store, edition, update-until, `act`, parts; or the notice's kind
   and `act`), or why it does not open.

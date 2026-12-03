@@ -1,5 +1,6 @@
 //! The licence API: `POST /api/lisensi/aktivasi` and `POST /api/lisensi/status` (ADR-0104,
-//! ADR-0105; plan 27 Task 6, rulings L11–L13, Z15, Z18, Z21).
+//! ADR-0105; plan 27 Task 6, rulings L11–L13, Z15, Z18, Z21), and the status of a PC whose key
+//! was unblocked (ADR-0108; plan 29 Task 3).
 //!
 //! Each test drives the router with [`TestSigner`] and a clock it moves itself, and opens every
 //! licence and notice it gets with the test public key, as the app would.
@@ -20,6 +21,7 @@ use stb_licence::{
     LicenceEdition, LicenceKey, LicencePayload, NoticeKind, NoticePayload, Opened, PartKind,
     PublicKeyEntry, fingerprint_part, open, public_key,
 };
+use stb_web::admin_cli;
 use stb_web::config::Config;
 use stb_web::db::Db;
 use stb_web::licence::{NewKey, repo};
@@ -1127,6 +1129,44 @@ async fn a_revoked_act_on_a_blocked_key_gets_moved() {
 
     let (_, answer) = api.status(new, &pc("two")).await;
     assert_eq!(answer["result"], "blocked", "{answer}");
+}
+
+/// Review Focus 5 of plan 29 (ADR-0108, ADR-0104): after `licence-unblock`, the blocked PC's
+/// next status check brings a freshly signed licence for its own `act` and parts, issued after
+/// the blocked notice it holds, so the app's lock lifts (a licence issued after the notice
+/// wins); the check after that is plain `active`.
+#[tokio::test]
+async fn after_unblock_the_status_of_the_blocked_pc_brings_a_licence() {
+    let api = api();
+    let first = api.activated(&pc("one")).await;
+    api.clock.advance(Duration::days(5));
+    admin_cli::licence_block(&api.db, &api.key, api.clock.now_utc()).unwrap();
+    api.clock.advance(Duration::days(1));
+    let (_, answer) = api.status(act(&first), &pc("one")).await;
+    assert_eq!(answer["result"], "blocked", "{answer}");
+    let notice = open_notice(&answer["notice"]);
+
+    api.clock.advance(Duration::days(2));
+    admin_cli::licence_unblock(&api.db, &api.key, api.clock.now_utc()).unwrap();
+    api.clock.advance(Duration::hours(3));
+
+    let (status, answer) = api.status(act(&first), &pc("one")).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["result"], "active", "{answer}");
+    let licence = open_licence(&answer["licence"]);
+    assert_eq!(licence.key, api.key.as_str());
+    assert_eq!(licence.act, first.act);
+    assert_eq!(licence.fp, pc("one"));
+    assert_eq!(licence.edition, LicenceEdition::Standard);
+    assert_eq!(licence.issued, T0 + Duration::days(8) + Duration::hours(3));
+    assert!(licence.issued > notice.at, "{licence:?} {notice:?}");
+    assert_eq!(notice.act, licence.act);
+
+    // Signed once: the next day's check is plain `active`, and nothing was counted.
+    api.clock.advance(Duration::days(1));
+    let (_, answer) = api.status(act(&first), &pc("one")).await;
+    assert_eq!(answer, json!({"result": "active"}));
+    assert_eq!(api.counts(), (0, 1, 1));
 }
 
 /// Signs with the test seed, and while signing for the first time changes the key's edition,

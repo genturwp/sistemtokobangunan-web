@@ -273,6 +273,20 @@ pub fn block_key(conn: &Connection, key_id: i64, now: OffsetDateTime) -> rusqlit
     one_row(changed)
 }
 
+/// Unblocks the key (ADR-0108): clears `blocked_at` and sets `changed_at` to `now`, so the
+/// blocked PC's next status check brings a newly signed licence, which lifts the blocked notice
+/// in the app (ADR-0104). A key that is unknown or not blocked is
+/// [`rusqlite::Error::QueryReturnedNoRows`] and nothing changes: `changed_at` is never set
+/// for a key that was not blocked.
+pub fn unblock_key(conn: &Connection, key_id: i64, now: OffsetDateTime) -> rusqlite::Result<()> {
+    let changed = conn.execute(
+        "UPDATE licence_key SET blocked_at = NULL, changed_at = ?2 \
+         WHERE id = ?1 AND blocked_at IS NOT NULL",
+        params![key_id, stored_time(now)?],
+    )?;
+    one_row(changed)
+}
+
 /// `Ok` when exactly one row changed; otherwise the row was not there.
 fn one_row(changed: usize) -> rusqlite::Result<()> {
     if changed == 1 {

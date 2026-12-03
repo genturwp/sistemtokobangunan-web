@@ -92,6 +92,7 @@ stb-web licence-create --edition <lite|standard|pro> --store <name> [--buyer <na
 stb-web licence-show <key>
 stb-web licence-change <key> [--edition <lite|standard|pro>] [--update-until YYYY-MM-DD]
 stb-web licence-block <key>
+stb-web licence-unblock <key>
 stb-web licence-sign-request <code> <out.lic> [--force]
 stb-web licence-open <file>
 ```
@@ -102,7 +103,9 @@ stb-web licence-open <file>
 - `licence-show` prints the key, its activations and its counted moves in the last 365 days
   (never the WhatsApp number).
 - `licence-change` changes the edition and/or update-until and sets `changed_at`, so the store's
-  next daily check brings a new licence; `licence-block` blocks the key (a refund).
+  next daily check brings a new licence; `licence-block` blocks the key (a refund);
+  `licence-unblock` clears the block and sets `changed_at`, so the blocked PC's next daily check
+  brings a new licence (ADR-0108); a key not blocked is left as it is.
 - `licence-sign-request` records the activation of a request code (`request_code`; with
   `--force`, a move beyond the limit is recorded as `support`), signs the licence through the
   signer and writes it to `<out.lic>`, which must not exist yet.
