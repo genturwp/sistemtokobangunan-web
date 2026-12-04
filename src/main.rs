@@ -25,6 +25,7 @@ const USAGE: &str = "usage: stb-web serve
        stb-web licence-show <key>
        stb-web licence-change <key> [--edition <lite|standard|pro>] [--update-until YYYY-MM-DD]
        stb-web licence-block <key>
+       stb-web licence-unblock <key>
        stb-web licence-sign-request <code> <out.lic> [--force]
        stb-web licence-open <file>";
 
@@ -225,6 +226,18 @@ fn run_licence(command: LicenceCommand) -> Result<(), String> {
                     _ => "a move, counted",
                 }
             );
+        }
+        LicenceCommand::Unblock(key) => {
+            let (row, cleared) = admin_cli::licence_unblock(&db, &key, now).map_err(failed)?;
+            match cleared {
+                Some(at) => println!(
+                    "{}: unblocked (was blocked at {}); its PC, if one is activated, gets a new \
+                     licence at its next daily check or 'Perbarui lisensi'",
+                    row.key.as_str(),
+                    admin_cli::shown_time(Some(at))
+                ),
+                None => println!("{}: not blocked; nothing changed", row.key.as_str()),
+            }
         }
         // Answered above, before the database is opened.
         LicenceCommand::Open(_) => {}

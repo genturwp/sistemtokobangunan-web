@@ -1,7 +1,8 @@
 //! The owner's command-line tools: `stb-web waitlist-export <file.csv>` and
 //! `stb-web backup <dest.db>` (website plan 1, Task 5; RFC-0001), and the licence server
 //! commands `licence-create`, `licence-show`, `licence-change`, `licence-block`,
-//! `licence-sign-request` (ADR-0105 §6; RFC-0006 *The website*; plan 27 Task 7) and
+//! `licence-sign-request` (ADR-0105 §6; RFC-0006 *The website*; plan 27 Task 7),
+//! `licence-unblock` (ADR-0108; plan 29 Task 3) and
 //! `licence-open`, which checks a licence or notice text with the public key (ruling Z25).
 //!
 //! Nothing here prints or logs lead data: callers report only counts and file paths. The
@@ -263,6 +264,8 @@ pub enum LicenceCommand {
     },
     /// `licence-block <key>`.
     Block(LicenceKey),
+    /// `licence-unblock <key>` (ADR-0108).
+    Unblock(LicenceKey),
     /// `licence-sign-request <code> <out.lic> [--force]`.
     SignRequest {
         code: String,
@@ -315,6 +318,7 @@ impl LicenceCommand {
                 })
             }
             ["licence-block", key] => Ok(LicenceCommand::Block(licence_key(key)?)),
+            ["licence-unblock", key] => Ok(LicenceCommand::Unblock(licence_key(key)?)),
             ["licence-open", file] => Ok(LicenceCommand::Open(PathBuf::from(file))),
             ["licence-sign-request", code, out, rest @ ..] => {
                 let force = match rest {
@@ -581,6 +585,28 @@ pub fn licence_block(
     let row = find(&tx, key)?;
     tx.commit()?;
     Ok((row, true))
+}
+
+/// `licence-unblock` (ADR-0108, ruling F4): in one `Immediate` transaction, clears the key's
+/// block and sets `changed_at` at `now`, so the blocked PC's next daily check or 'Perbarui
+/// lisensi' brings a newly signed licence and its read-only lock lifts (ADR-0104). Returns the
+/// key as stored and the block time it cleared; `None` when the key was not blocked, and then
+/// nothing changes.
+pub fn licence_unblock(
+    db: &Db,
+    key: &LicenceKey,
+    now: OffsetDateTime,
+) -> Result<(KeyRow, Option<OffsetDateTime>), AdminError> {
+    let mut conn = db.lock_blocking();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let row = find(&tx, key)?;
+    let Some(blocked_at) = row.blocked_at else {
+        return Ok((row, None));
+    };
+    repo::unblock_key(&tx, row.id, issue::utc_second(now))?;
+    let row = find(&tx, key)?;
+    tx.commit()?;
+    Ok((row, Some(blocked_at)))
 }
 
 /// What `licence-sign-request` did.

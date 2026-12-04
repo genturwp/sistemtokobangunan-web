@@ -1,5 +1,5 @@
 //! The licence server commands (ADR-0105 §6; plan 27 Task 7): `licence-create`, `licence-show`,
-//! `licence-change`, `licence-block` and `licence-sign-request`.
+//! `licence-change`, `licence-block`, `licence-unblock` (ADR-0108) and `licence-sign-request`.
 //!
 //! Most tests call the commands' functions against a temporary database and [`TestSigner`]; a
 //! few run the real `stb-web` process, one of them against a real `stb-signer` service on a
@@ -402,6 +402,156 @@ fn block_sets_blocked_at_and_keeps_the_first_time() {
     assert_eq!(row.blocked_at, Some(T0));
 }
 
+// ---- licence-unblock (ADR-0108; plan 29 Task 3, ruling F4) ---------------------------------
+
+/// The key as stored now.
+fn stored(store: &Store) -> stb_web::licence::KeyRow {
+    repo::find_key(&store.db.lock_blocking(), &store.key)
+        .unwrap()
+        .unwrap()
+}
+
+#[test]
+fn unblock_clears_the_block_and_marks_the_key_changed() {
+    let store = store();
+    admin_cli::licence_change(
+        &store.db,
+        &store.key,
+        Some(LicenceEdition::Pro),
+        None,
+        T0 - Duration::days(2),
+    )
+    .unwrap();
+    admin_cli::licence_block(&store.db, &store.key, T0).unwrap();
+    let blocked = stored(&store);
+
+    // A time with a fraction of a second is stored to the second, like every other time.
+    let at = T0 + Duration::days(1) + Duration::milliseconds(700);
+    let (row, cleared) = admin_cli::licence_unblock(&store.db, &store.key, at).unwrap();
+
+    assert_eq!(cleared, Some(T0), "the block it cleared");
+    assert_eq!(row.blocked_at, None);
+    assert_eq!(row.changed_at, Some(T0 + Duration::days(1)));
+    assert_eq!(row, stored(&store));
+    // Nothing else about the key changes.
+    assert_eq!(
+        stb_web::licence::KeyRow {
+            blocked_at: blocked.blocked_at,
+            changed_at: blocked.changed_at,
+            ..row.clone()
+        },
+        blocked
+    );
+
+    // Blocked again later, it keeps the new block's time, not the cleared one.
+    let (row, newly) =
+        admin_cli::licence_block(&store.db, &store.key, T0 + Duration::days(3)).unwrap();
+    assert!(newly);
+    assert_eq!(row.blocked_at, Some(T0 + Duration::days(3)));
+}
+
+#[test]
+fn unblock_of_a_key_not_blocked_changes_nothing() {
+    let store = store();
+    admin_cli::licence_change(&store.db, &store.key, None, Some(date!(2029 - 01 - 31)), T0)
+        .unwrap();
+    let before = stored(&store);
+
+    let (row, cleared) =
+        admin_cli::licence_unblock(&store.db, &store.key, T0 + Duration::days(1)).unwrap();
+
+    assert_eq!(cleared, None);
+    assert_eq!(row, before);
+    assert_eq!(
+        stored(&store),
+        before,
+        "changed_at stays {:?}",
+        before.changed_at
+    );
+
+    // The repository refuses it too, so no caller can mark an unblocked key changed.
+    let refused = repo::unblock_key(
+        &store.db.lock_blocking(),
+        store.key_id,
+        T0 + Duration::days(1),
+    );
+    assert!(
+        matches!(refused, Err(rusqlite::Error::QueryReturnedNoRows)),
+        "{refused:?}"
+    );
+    assert_eq!(stored(&store), before);
+}
+
+#[test]
+fn unblock_of_an_unknown_key_fails() {
+    let store = store();
+    admin_cli::licence_block(&store.db, &store.key, T0).unwrap();
+    let other = LicenceKey::from_random([8; 12]);
+
+    let result = admin_cli::licence_unblock(&store.db, &other, T0 + Duration::days(1));
+
+    assert!(
+        matches!(&result, Err(AdminError::UnknownKey(text)) if text == other.as_str()),
+        "{result:?}"
+    );
+    assert_eq!(
+        stored(&store).blocked_at,
+        Some(T0),
+        "the stored key is untouched"
+    );
+}
+
+#[test]
+fn licence_unblock_through_the_binary() {
+    let dir = short_dir();
+    let database = dir.path().join("stb.db");
+    let db = Db::open(&database).unwrap();
+    let key = LicenceKey::from_random([3; 12]);
+    admin_cli::licence_create(&db, &options("Uji"), key.clone(), T0).unwrap();
+    admin_cli::licence_block(&db, &key, T0).unwrap();
+    drop(db);
+    let vars = [("STB_DATABASE_PATH", database.as_path())];
+
+    let output = run(&vars, &["licence-unblock", &key.as_str().to_lowercase()]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = text(&output.stdout);
+    assert!(stdout.starts_with(key.as_str()), "{stdout}");
+    assert!(stdout.contains("unblocked"), "{stdout}");
+    assert!(
+        stdout.contains("2027-01-04T02:00:00Z"),
+        "the cleared block: {stdout}"
+    );
+    assert!(
+        stdout.contains("its PC, if one is activated, gets a new licence"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("Perbarui lisensi"), "{stdout}");
+    let row = repo::find_key(&Db::open(&database).unwrap().lock_blocking(), &key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.blocked_at, None);
+    let changed_at = row.changed_at.expect("changed_at is set");
+
+    // Again: not blocked, nothing changes, exit 0.
+    let output = run(&vars, &["licence-unblock", key.as_str()]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = text(&output.stdout);
+    assert!(stdout.contains("not blocked"), "{stdout}");
+    assert!(stdout.contains("nothing changed"), "{stdout}");
+    let row = repo::find_key(&Db::open(&database).unwrap().lock_blocking(), &key)
+        .unwrap()
+        .unwrap();
+    assert_eq!(row.changed_at, Some(changed_at));
+
+    // An unknown key: `error: …` with exit 1.
+    let unknown = LicenceKey::from_random([4; 12]);
+    let output = run(&vars, &["licence-unblock", unknown.as_str()]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(text(&output.stdout).is_empty(), "{output:?}");
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("error: no licence key"), "{stderr}");
+}
+
 // ---- licence-sign-request ------------------------------------------------------------------
 
 #[test]
@@ -721,6 +871,10 @@ fn parse_reads_each_command() {
         Ok(LicenceCommand::Block(key.clone()))
     );
     assert_eq!(
+        LicenceCommand::parse(&["licence-unblock", &k.to_lowercase()]),
+        Ok(LicenceCommand::Unblock(key.clone()))
+    );
+    assert_eq!(
         LicenceCommand::parse(&["licence-sign-request", "CODE", "a.lic", "--force"]),
         Ok(LicenceCommand::SignRequest {
             code: "CODE".into(),
@@ -780,6 +934,9 @@ fn parse_refuses_mistakes() {
         &["licence-change", k][..],
         &["licence-change", k, "--store", "TB"][..],
         &["licence-block"][..],
+        &["licence-unblock"][..],
+        &["licence-unblock", k, k][..],
+        &["licence-unblock", "STB-NOT-A-KEY"][..],
         &["licence-sign-request", "CODE"][..],
         &["licence-sign-request", "CODE", "a.lic", "--forse"][..],
         &[
@@ -850,6 +1007,7 @@ fn licence_commands_print_the_usage_on_wrong_arguments() {
         &["licence-create"][..],
         &["licence-show"][..],
         &["licence-sign-request", "x"][..],
+        &["licence-unblock"][..],
     ] {
         let output = run(&[], args);
 
@@ -857,6 +1015,10 @@ fn licence_commands_print_the_usage_on_wrong_arguments() {
         let stderr = text(&output.stderr);
         assert!(
             stderr.contains("licence-sign-request <code> <out.lic> [--force]"),
+            "{args:?}: {stderr}"
+        );
+        assert!(
+            stderr.contains("stb-web licence-unblock <key>"),
             "{args:?}: {stderr}"
         );
     }
