@@ -231,8 +231,8 @@ fn run_licence(command: LicenceCommand) -> Result<(), String> {
             let (row, cleared) = admin_cli::licence_unblock(&db, &key, now).map_err(failed)?;
             match cleared {
                 Some(at) => println!(
-                    "{}: unblocked (was blocked at {}); its PC gets a new licence at its next \
-                     daily check or 'Perbarui lisensi'",
+                    "{}: unblocked (was blocked at {}); its PC, if one is activated, gets a new \
+                     licence at its next daily check or 'Perbarui lisensi'",
                     row.key.as_str(),
                     admin_cli::shown_time(Some(at))
                 ),

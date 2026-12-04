@@ -398,7 +398,9 @@ there are kept in both; the example leaves them off. Keep them elsewhere, or acc
   after the blocked notice wins, ADR-0104). A store that does not go online stays locked until
   then, or until it imports a licence made with `licence-sign-request` from its request code
   (the same PC counts nothing). A key that is not blocked prints `not blocked; nothing
-  changed` and changes nothing.
+  changed` and changes nothing. If the store is online and still locked a day later, the
+  answer that carried the new licence was lost and later checks answer plain `active`: have
+  the store press *Perbarui lisensi*. Running `licence-unblock` again does nothing.
 - `licence-open <file>` opens a licence or notice text with `STB_LICENCE_PUBLIC_KEY`, as the app
   does, and prints its fields (store, edition, update-until, `act`, parts; or the notice's kind
   and `act`), or why it does not open.
@@ -575,6 +577,8 @@ the field:
 - **moves and revocations since:** the old PC is active again and the new PC's `act` is unknown,
   so two PCs run on one licence and the old one is never told it moved;
 - **blocks since:** a refunded key works again;
+- **unblocks since:** an unblocked key is blocked again, and its PC is locked again at its next
+  check;
 - **the `act` counter:** SQLite's `sqlite_sequence` goes back with the file, so new activations
   would get `act` numbers already inside licences in the field, and a later moved notice could
   reach a PC that was never the one revoked.

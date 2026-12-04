@@ -521,6 +521,10 @@ fn licence_unblock_through_the_binary() {
         stdout.contains("2027-01-04T02:00:00Z"),
         "the cleared block: {stdout}"
     );
+    assert!(
+        stdout.contains("its PC, if one is activated, gets a new licence"),
+        "{stdout}"
+    );
     assert!(stdout.contains("Perbarui lisensi"), "{stdout}");
     let row = repo::find_key(&Db::open(&database).unwrap().lock_blocking(), &key)
         .unwrap()
