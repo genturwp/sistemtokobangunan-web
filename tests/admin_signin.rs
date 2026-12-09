@@ -407,3 +407,80 @@ async fn a_reset_ends_a_signed_in_session() {
     assert_eq!(page.status, StatusCode::SEE_OTHER);
     assert_eq!(page.location(), Some("/admin/masuk"));
 }
+
+#[tokio::test]
+async fn concurrent_wrong_posts_are_limited_to_five() {
+    let db = db_with_owner();
+    let clock = TestClock::new();
+    let app = make_app(&db, &clock);
+
+    let mut posts = tokio::task::JoinSet::new();
+    for _ in 0..8 {
+        let app = app.clone();
+        posts.spawn(async move {
+            try_sign_in(&app, USERNAME, "salah salah salah", &code_at(T0), CLIENT)
+                .await
+                .status
+        });
+    }
+    let mut statuses = Vec::new();
+    while let Some(status) = posts.join_next().await {
+        statuses.push(status.unwrap());
+    }
+    let failed = statuses
+        .iter()
+        .filter(|status| **status == StatusCode::UNPROCESSABLE_ENTITY)
+        .count();
+    let throttled = statuses
+        .iter()
+        .filter(|status| **status == StatusCode::TOO_MANY_REQUESTS)
+        .count();
+    assert_eq!((failed, throttled), (5, 3), "{statuses:?}");
+    let logged = admin_log(&db)
+        .iter()
+        .filter(|(_, action, _, _)| action == "gagal_masuk")
+        .count();
+    assert_eq!(logged, 5);
+}
+
+#[tokio::test]
+async fn two_simultaneous_posts_with_one_code_make_one_session() {
+    let db = db_with_owner();
+    let clock = TestClock::new();
+    let app = make_app(&db, &clock);
+    let code = code_at(T0);
+
+    let (first, second) = tokio::join!(
+        try_sign_in(&app, USERNAME, PASSWORD, &code, CLIENT),
+        try_sign_in(&app, USERNAME, PASSWORD, &code, "198.51.100.9"),
+    );
+    let mut statuses = [first.status, second.status];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [StatusCode::SEE_OTHER, StatusCode::UNPROCESSABLE_ENTITY]
+    );
+    assert_eq!(sessions(&db).len(), 1);
+}
+
+#[tokio::test]
+async fn a_success_frees_its_reserved_places() {
+    let db = db_with_owner();
+    let clock = TestClock::new();
+    let app = make_app(&db, &clock);
+    // Four failures, then six successes (one per step): a success counts against nothing.
+    for _ in 0..4 {
+        try_sign_in(&app, USERNAME, "salah salah salah", &code_at(T0), CLIENT).await;
+    }
+    for _ in 0..6 {
+        let now = clock.now_utc();
+        let answer = try_sign_in(&app, USERNAME, PASSWORD, &code_at(now), CLIENT).await;
+        assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.body);
+        clock.advance(Duration::seconds(30));
+    }
+    // The fifth failure is still allowed and answered; the sixth is throttled.
+    let fifth = try_sign_in(&app, USERNAME, "salah salah salah", &code_at(T0), CLIENT).await;
+    assert_eq!(fifth.status, StatusCode::UNPROCESSABLE_ENTITY);
+    let sixth = try_sign_in(&app, USERNAME, "salah salah salah", &code_at(T0), CLIENT).await;
+    assert_eq!(sixth.status, StatusCode::TOO_MANY_REQUESTS);
+}

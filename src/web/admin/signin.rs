@@ -77,13 +77,14 @@ pub async fn form(State(state): State<AppState>, headers: HeaderMap) -> Response
 
 /// `POST /admin/masuk`: signs in with the username, the password and the code.
 ///
-/// Over either limit the answer is [`THROTTLED`] (429) and nothing is checked. Otherwise the
+/// One place on each limit is reserved first; over either limit the answer is [`THROTTLED`]
+/// (429), the other place is given back, and nothing is checked. Otherwise the
 /// password is verified on a blocking thread (a dummy verify for an unknown name, ruling W10),
 /// then the code; the code's step is recorded only if it is later than the last one, so a
 /// code is never accepted twice, even by two sign-ins at once. A success makes the session and
-/// logs `masuk` in one transaction and answers 303 to *Prospek* with the cookie; a failure is
-/// counted against the address and the username, logs `gagal_masuk`, and shows [`FAILED`]
-/// (422).
+/// logs `masuk` in one transaction, gives both places back and answers 303 to *Prospek* with the
+/// cookie; a failure keeps its places (counted against the address and the username), logs
+/// `gagal_masuk`, and shows [`FAILED`] (422). An internal error keeps them too.
 pub async fn submit(
     State(state): State<AppState>,
     peer: Option<Extension<ConnectInfo<SocketAddr>>>,
@@ -104,11 +105,20 @@ pub async fn submit(
     let ip_key = bucket(client);
     let user_key: [u8; 32] = Sha256::digest(username.as_bytes()).into();
 
+    // Reserve a place on both counters before anything is verified, so concurrent posts cannot
+    // all pass a check that is counted only after their verify (ADR-0124 §4). A success gives
+    // its places back; a failure keeps them.
     let limits = &state.limits;
     let instant = state.clock.now();
-    if limits.signin_by_ip.is_full(ip_key, instant)
-        || limits.signin_by_user.is_full(user_key, instant)
-    {
+    let ip_ok = limits.signin_by_ip.allow(ip_key, instant);
+    let user_ok = limits.signin_by_user.allow(user_key, instant);
+    if !(ip_ok && user_ok) {
+        if ip_ok {
+            limits.signin_by_ip.release(ip_key, instant);
+        }
+        if user_ok {
+            limits.signin_by_user.release(user_key, instant);
+        }
         tracing::warn!(result = "throttled", "admin sign-in refused");
         return page(typed, THROTTLED, StatusCode::TOO_MANY_REQUESTS);
     }
@@ -198,6 +208,8 @@ pub async fn submit(
 
     match outcome {
         Ok(Some((user_id, new))) => {
+            limits.signin_by_ip.release(ip_key, instant);
+            limits.signin_by_user.release(user_key, instant);
             tracing::info!(user_id, "admin signed in");
             (
                 AppendHeaders([(header::SET_COOKIE, session::set_cookie(&new.token))]),
@@ -206,8 +218,6 @@ pub async fn submit(
                 .into_response()
         }
         Ok(None) => {
-            limits.signin_by_ip.allow(ip_key, instant);
-            limits.signin_by_user.allow(user_key, instant);
             tracing::warn!(result = "failed", "admin sign-in refused");
             page(typed, FAILED, StatusCode::UNPROCESSABLE_ENTITY)
         }
