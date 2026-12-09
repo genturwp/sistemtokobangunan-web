@@ -2,6 +2,7 @@
 //! [`AdminSession`] every admin page requires, the CSRF check of every admin `POST`, and the
 //! headers of every admin answer (ruling W12).
 
+pub mod prospek;
 pub mod rilis;
 pub mod signin;
 
@@ -31,7 +32,16 @@ pub fn routes() -> Router<AppState> {
         .route("/admin", get(|| async { Redirect::to(HOME_PATH) }))
         .route(SIGNIN_PATH, get(signin::form).post(signin::submit))
         .route("/admin/keluar", post(signin::sign_out))
-        .route(HOME_PATH, get(prospek))
+        .route(HOME_PATH, get(prospek::page))
+        .route(
+            prospek::PESAN_PATH,
+            get(prospek::pesan).post(prospek::pesan_save),
+        )
+        .route(
+            "/admin/prospek/{id}",
+            get(prospek::detail).post(prospek::save),
+        )
+        .route("/admin/prospek/{id}/hapus", post(prospek::hapus))
         // Only the upload raises axum's body limit (RFC-0008 §3).
         .route(
             rilis::PATH,
@@ -106,16 +116,4 @@ pub fn check_csrf(session: &Session, posted: &str) -> bool {
 /// `noindex` meta through `admin/base.html`).
 pub fn admin_page(template: impl Template) -> Response {
     with_no_store(render(&template))
-}
-
-/// *Prospek* until Task 5 builds it: the admin layout with nothing in it yet.
-#[derive(Template)]
-#[template(path = "admin/prospek.html")]
-pub struct ProspekTemplate {
-    pub csrf: String,
-}
-
-/// `GET /admin/prospek`.
-async fn prospek(AdminSession(session): AdminSession) -> Response {
-    admin_page(ProspekTemplate { csrf: session.csrf })
 }

@@ -1,0 +1,81 @@
+{% extends "admin/base.html" %}
+{#- One lead (RFC-0008 §5, ADR-0126 §3–§5). Left: who it is and the message 'Chat WhatsApp'
+    will open, so the owner reads it before sending. Right: status and notes. 'Hapus data' is
+    last and asks in a <details> first; its button posts yakin=ya. Under 1024 px the two
+    columns stack in the same order. -#}
+
+{% block title %}{{ lead.name }} | Prospek{% endblock %}
+{% block current_prospek %}aria-current="page"{% endblock %}
+
+{% block content %}
+<p class="back-link"><a href="/admin/prospek{% if !trial %}?jenis=waitlist{% endif %}">Kembali ke daftar Prospek</a></p>
+<h1 class="lead-title">{{ lead.name }}</h1>
+<p class="page-lead">{{ lead.store }} ({% if trial %}Coba Gratis{% else %}Waitlist{% endif %})</p>
+
+{% if let Some(done) = done %}
+<p class="notice" role="status">{{ done }}</p>
+{% endif %}
+{% if let Some(error) = error %}
+<p class="form-alert" role="alert" id="form-error">{{ error.message }}</p>
+{% endif %}
+
+<div class="lead-layout">
+<section aria-labelledby="data-title">
+  <h2 id="data-title" class="visually-hidden">Data prospek</h2>
+  <dl class="lead-data">
+    <div><dt>WhatsApp</dt><dd class="lead-number">{{ lead.whatsapp }}</dd></div>
+    <div><dt>Email</dt><dd>{% if let Some(email) = lead.email %}{{ email }}{% else %}<span class="muted">-</span>{% endif %}</dd></div>
+    <div><dt>Daftar pertama</dt><dd>{{ created }}</dd></div>
+    <div><dt>Daftar terakhir</dt><dd>{{ signup_full }}</dd></div>
+    {%- if trial %}
+    <div><dt>Unduh terakhir</dt><dd>{% if let Some(download) = download_full %}{{ download }}{% else %}<span class="muted">Belum unduh</span>{% endif %}</dd></div>
+    <div><dt>Sisa trial (perkiraan)</dt><dd><span class="days{% if lead.ending %} days-ending{% endif %}">{{ lead.days }}</span>{% if let Some(note) = lead.day_note %} <span class="day-note">{{ note }}</span>{% endif %}</dd></div>
+    {%- endif %}
+    <div><dt>Sumber</dt><dd>{% if let Some(source) = lead.source %}{{ source }}{% else %}<span class="muted">-</span>{% endif %}</dd></div>
+  </dl>
+
+  <section class="chat-panel" aria-labelledby="chat-title">
+    <h2 id="chat-title">Pesan {{ lead.stage_label }}</h2>
+    <p class="chat-message">{{ lead.message }}</p>
+    <a class="button-link" href="{{ lead.chat_link }}" target="_blank" rel="noopener noreferrer">Chat WhatsApp<span class="visually-hidden"> dengan {{ lead.name }} (tab baru)</span></a>
+    <p class="field-hint">Terbuka di tab baru; pesannya masih bisa diubah di WhatsApp sebelum dikirim. Teks tiap tahap diatur di <a href="/admin/prospek/pesan">Pesan WhatsApp</a>.</p>
+  </section>
+</section>
+
+<section class="lead-edit" aria-labelledby="edit-title">
+  <h2 id="edit-title">Tindak lanjut</h2>
+  <form method="post" action="/admin/prospek/{{ lead.id }}" novalidate>
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="field">
+      <label for="lead-status">Status</label>
+      <select id="lead-status" name="status"
+              {%- if self.invalid("status") %} aria-invalid="true" aria-describedby="form-error" autofocus{% endif %}>
+        {%- for choice in statuses %}
+        <option value="{{ choice.value }}" {% if choice.value == form_status %}selected{% endif %}>{{ choice.label }}</option>
+        {%- endfor %}
+      </select>
+    </div>
+    <div class="field">
+      <label for="lead-notes">Catatan</label>
+      <textarea id="lead-notes" name="notes" rows="6" maxlength="{{ max_notes }}"
+                aria-describedby="{% if self.invalid("notes") %}form-error {% endif %}notes-hint"
+                {%- if self.invalid("notes") %} aria-invalid="true" autofocus{% endif %}>{{ form_notes }}</textarea>
+      <p class="field-hint" id="notes-hint">Hanya untuk Anda; tidak dikirim ke prospek. Paling banyak 2.000 karakter.</p>
+    </div>
+    <button type="submit">Simpan</button>
+  </form>
+
+  <details class="confirm confirm-danger lead-delete"{% if self.invalid("hapus") %} open{% endif %}>
+    <summary>Hapus data</summary>
+    <div class="confirm-body">
+      <p>Hapus semua data {{ lead.name }}: nama, nomor, email, catatan, dan tautan unduhannya? Pakai ini bila prospek meminta datanya dihapus. Tidak bisa dibatalkan.</p>
+      <form method="post" action="/admin/prospek/{{ lead.id }}/hapus">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="yakin" value="ya">
+        <button type="submit" class="button-danger">Ya, hapus data</button>
+      </form>
+    </div>
+  </details>
+</section>
+</div>
+{% endblock %}

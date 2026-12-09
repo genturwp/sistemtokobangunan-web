@@ -5,7 +5,8 @@
 //! `licence-unblock` (ADR-0108; plan 29 Task 3) and
 //! `licence-open`, which checks a licence or notice text with the public key (ruling Z25),
 //! and the back-office account commands `admin-create`, `admin-reset-password` and
-//! `admin-reset-totp` (ADR-0124 §1; RFC-0008 §2; website plan 2 Task 1).
+//! `admin-reset-totp` (ADR-0124 §1; RFC-0008 §2; website plan 2 Task 1), and `lead-expire`,
+//! the daily 12-month cleanup of leads (ADR-0126 §5; plan 2 Task 5).
 //!
 //! Nothing here prints or logs lead data: callers report only counts and file paths. The
 //! licence commands show a key's store and buyer to the operator who asked for that key, never
@@ -250,6 +251,26 @@ pub fn backup(db: &Db, dest: &Path) -> Result<(), AdminError> {
         let _ = std::fs::remove_file(dest);
         AdminError::from(error)
     })
+}
+
+/// `lead-expire`: deletes the leads past retention ([`crate::prospek::expire`], ADR-0126 §5) and
+/// writes one `admin_log` row (`lead_expire`, no user) with the count only, in one
+/// transaction. Returns the count; never any lead data.
+pub fn lead_expire(db: &Db, now: OffsetDateTime) -> Result<usize, AdminError> {
+    let mut conn = db.lock_blocking();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let deleted = crate::prospek::expire(&tx, now)?;
+    auth::log::write(
+        &tx,
+        &auth::stored_time(now)?,
+        None,
+        "lead_expire",
+        "lead",
+        None,
+        Some(&serde_json::json!({ "deleted": deleted })),
+    )?;
+    tx.commit()?;
+    Ok(deleted)
 }
 
 // ---- Licence server commands (ADR-0105 §6) ---------------------------------------------------

@@ -801,3 +801,379 @@ button {
     border-left: 1px solid var(--line);
   }
 }
+
+/* Prospek (/admin/prospek, a lead's page, /admin/prospek/pesan). A call list: the days left
+   is the one figure that orders the work, so it is the largest text in a row; everything else
+   stays quiet. On a phone each lead is a block with its labels; from 1024 px a table. */
+
+.visually-hidden {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.muted {
+  color: var(--muted);
+}
+
+.field select,
+.field input[type="search"] {
+  display: block;
+  width: 100%;
+  min-height: 2.75rem;
+  font: inherit;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid #9a9a9a;
+  border-radius: 0.5rem;
+  background: var(--bg);
+  color: var(--text);
+}
+
+.field select:focus,
+.field input[type="search"]:focus {
+  outline: 3px solid var(--accent-soft);
+  outline-offset: 1px;
+  border-color: var(--accent);
+}
+
+.field select[aria-invalid="true"] {
+  border-color: var(--late);
+  outline: 2px solid var(--late);
+}
+
+.lead-filters {
+  display: grid;
+  gap: 0 1rem;
+  margin: 0 0 0.5rem;
+  padding: 0.75rem 1rem;
+  border-radius: 0.5rem;
+  background: var(--panel);
+}
+
+.lead-filters .field {
+  margin-bottom: 0.75rem;
+}
+
+.lead-filters button {
+  min-height: 2.75rem;
+}
+
+.lead-count {
+  margin: 0.75rem 0 0.5rem;
+  color: var(--muted);
+  font-size: 0.9375rem;
+}
+
+.lead-table {
+  width: 100%;
+  border-collapse: collapse;
+}
+
+/* Phone: one block per lead, the label before each value. */
+.lead-table thead {
+  display: none;
+}
+
+.lead-table tr {
+  display: block;
+  padding: 0.75rem 0;
+  border-top: 1px solid var(--line);
+}
+
+.lead-table th,
+.lead-table td {
+  display: block;
+  padding: 0.125rem 0;
+  text-align: left;
+  font-weight: 400;
+}
+
+.lead-table td[data-label]::before {
+  content: attr(data-label) ": ";
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.lead-who {
+  display: block;
+}
+
+.lead-name {
+  font-weight: 700;
+  font-size: 1.0625rem;
+}
+
+.lead-store,
+.lead-email,
+.lead-notes {
+  display: block;
+}
+
+.lead-email,
+.lead-notes {
+  color: var(--muted);
+  font-size: 0.875rem;
+  overflow-wrap: anywhere;
+}
+
+/* A long note shows its first two lines in the list; the lead's page has all of it. */
+.lead-notes {
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  max-width: 22rem;
+}
+
+.lead-number {
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.days {
+  font-size: 1.25rem;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Three days or fewer: bolder and in the accent; the number itself already says it. */
+.days-ending {
+  font-weight: 800;
+  color: var(--accent);
+}
+
+.day-note {
+  margin-left: 0.25rem;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.status-tag {
+  display: inline-block;
+  padding: 0 0.5rem;
+  border: 1px solid var(--line);
+  border-radius: 0.375rem;
+  background: var(--bg);
+  font-size: 0.875rem;
+  white-space: nowrap;
+}
+
+.lead-actions {
+  display: flex !important;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  padding-top: 0.5rem !important;
+}
+
+.chat-link,
+.edit-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 2.75rem;
+  padding: 0.5rem 0.875rem;
+  border-radius: 0.625rem;
+  font-weight: 700;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.chat-link {
+  background: var(--accent);
+  color: #fff;
+}
+
+.edit-link {
+  border: 1px solid var(--accent);
+  color: var(--accent);
+}
+
+.chat-link:hover,
+.edit-link:hover {
+  text-decoration: underline;
+}
+
+/* A lead's page */
+
+.back-link {
+  margin: 0 0 0.5rem;
+}
+
+.admin h1.lead-title {
+  margin-bottom: 0.25rem;
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.lead-layout {
+  display: grid;
+  gap: 1.5rem;
+}
+
+.lead-data {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(12rem, 1fr));
+  gap: 0.75rem 1rem;
+  margin: 0 0 1.5rem;
+}
+
+.lead-data dt {
+  font-size: 0.875rem;
+  color: var(--muted);
+}
+
+.lead-data dd {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.chat-panel {
+  padding: 1rem;
+  border-left: 4px solid var(--accent);
+  border-radius: 0.25rem;
+  background: var(--panel);
+}
+
+.chat-panel h2 {
+  margin-top: 0;
+}
+
+.chat-message {
+  margin: 0 0 1rem;
+  padding: 0.75rem 1rem;
+  border-radius: 0.5rem;
+  background: var(--bg);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.chat-panel .field-hint {
+  margin-top: 0.75rem;
+}
+
+.lead-edit h2 {
+  margin-top: 0;
+}
+
+.lead-delete {
+  margin-top: 2rem;
+  padding-top: 1rem;
+  border-top: 1px solid var(--line);
+}
+
+.lead-delete form,
+.stage form {
+  margin: 0;
+}
+
+/* Pesan WhatsApp */
+
+.stage-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  max-width: 48rem;
+}
+
+.stage {
+  padding: 1rem 0;
+  border-top: 1px solid var(--line);
+}
+
+.stage-name {
+  font-size: 1.125rem;
+}
+
+.stage-when {
+  margin: 0 0 0.5rem;
+}
+
+.stage .field-error {
+  margin: 0 0 0.5rem;
+  font-weight: 600;
+}
+
+.stage textarea[aria-invalid="true"] {
+  border-color: var(--late);
+  outline: 2px solid var(--late);
+}
+
+@media (min-width: 40rem) {
+  .lead-filters {
+    grid-template-columns: 12rem 16rem minmax(12rem, 1fr) auto;
+    align-items: start;
+  }
+
+  .lead-filters button {
+    margin-top: 1.75rem; /* level with the inputs, under their labels */
+  }
+}
+
+/* From 1024 px: a table, and a lead's page in two columns. */
+@media (min-width: 64rem) {
+  .lead-table thead {
+    display: table-header-group;
+  }
+
+  .lead-table tr {
+    display: table-row;
+    padding: 0;
+    border-top: 0;
+  }
+
+  .lead-table th,
+  .lead-table td {
+    display: table-cell;
+    padding: 0.625rem 0.75rem 0.625rem 0;
+    border-top: 1px solid var(--line);
+    vertical-align: top;
+  }
+
+  .lead-table thead th {
+    font-size: 0.875rem;
+    font-weight: 600;
+    color: var(--muted);
+    border-top: 0;
+    vertical-align: bottom;
+  }
+
+  .lead-table td[data-label]::before {
+    content: none;
+  }
+
+  .lead-table .col-days {
+    min-width: 8rem;
+  }
+
+  .lead-actions {
+    display: table-cell !important;
+    padding-top: 0.625rem !important;
+    text-align: right !important;
+    white-space: nowrap;
+  }
+
+  .lead-actions a + a {
+    margin-left: 0.5rem;
+  }
+
+  .day-note {
+    display: block;
+    margin-left: 0;
+  }
+
+  .lead-layout {
+    grid-template-columns: minmax(0, 1fr) 24rem;
+    align-items: start;
+    gap: 2.5rem;
+  }
+
+  .lead-edit {
+    padding-left: 2.5rem;
+    border-left: 1px solid var(--line);
+  }
+}

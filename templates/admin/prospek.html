@@ -1,9 +1,120 @@
 {% extends "admin/base.html" %}
+{#- Prospek (RFC-0008 §5, ADR-0126 §3; ruling W11). A call list: the filters on one line, then
+    the leads in the order to call them. The days-left number is the one loud thing; three
+    days or fewer are bold as well as small, so colour is never the only sign. From 1024 px a
+    table; on a phone each lead is a block with its labels (data-label). The filters are a
+    plain GET form, so the address can be bookmarked and the back button works. -#}
 
 {% block title %}Prospek{% endblock %}
 {% block current_prospek %}aria-current="page"{% endblock %}
 
 {% block content %}
 <h1>Prospek</h1>
-<p class="empty-note">Daftar prospek belum tersedia.</p>
+<p class="page-lead">
+  {%- if trial -%}
+  Yang trialnya paling dekat selesai ada di atas. Sisa trial dihitung 14 hari dari unduhan terakhir, jadi hanya perkiraan.
+  {%- else -%}
+  Pendaftar daftar tunggu, yang terbaru di atas.
+  {%- endif -%}
+</p>
+
+{% if let Some(done) = done %}
+<p class="notice" role="status">{{ done }}</p>
+{% endif %}
+
+<form class="lead-filters" method="get" action="/admin/prospek" role="search" aria-label="Saring prospek">
+  <div class="field">
+    <label for="jenis">Jenis</label>
+    <select id="jenis" name="jenis">
+      <option value="trial" {% if trial %}selected{% endif %}>Coba Gratis</option>
+      <option value="waitlist" {% if !trial %}selected{% endif %}>Waitlist</option>
+    </select>
+  </div>
+  <div class="field">
+    <label for="status">Status</label>
+    <select id="status" name="status">
+      {%- for choice in statuses %}
+      <option value="{{ choice.value }}" {% if choice.value == status %}selected{% endif %}>{{ choice.label }}</option>
+      {%- endfor %}
+    </select>
+  </div>
+  <div class="field field-search">
+    <label for="q">Cari</label>
+    <input type="search" id="q" name="q" value="{{ q }}" maxlength="100"
+           autocomplete="off" spellcheck="false" aria-describedby="q-hint">
+    <p class="field-hint" id="q-hint">Nama, toko, nomor WhatsApp, atau email.</p>
+  </div>
+  <button type="submit" class="button-secondary">Tampilkan</button>
+</form>
+
+<p class="lead-count" role="status">{{ leads.len() }} prospek</p>
+
+{% if leads.is_empty() %}
+{% if filtered %}
+<p class="empty-note">Tidak ada prospek yang cocok. Pilih status <strong>Semua status</strong> atau kosongkan pencarian.
+  <a href="/admin/prospek?jenis={{ jenis }}">Tampilkan semua yang aktif</a></p>
+{% else if trial %}
+<p class="empty-note">Belum ada prospek Coba Gratis yang aktif. Prospek muncul di sini setelah ada yang mengisi formulir Coba Gratis.</p>
+{% else %}
+<p class="empty-note">Belum ada pendaftar daftar tunggu yang aktif.</p>
+{% endif %}
+{% else %}
+<table class="lead-table">
+  <caption class="visually-hidden">Daftar prospek {% if trial %}Coba Gratis{% else %}Waitlist{% endif %}</caption>
+  <thead>
+    <tr>
+      <th scope="col">Prospek</th>
+      <th scope="col">WhatsApp</th>
+      {%- if trial %}
+      <th scope="col">Unduh terakhir</th>
+      <th scope="col" class="col-days">{{ days_heading }}</th>
+      {%- else %}
+      <th scope="col">Daftar terakhir</th>
+      {%- endif %}
+      <th scope="col">Status</th>
+      <th scope="col">Sumber</th>
+      <th scope="col"><span class="visually-hidden">Aksi</span></th>
+    </tr>
+  </thead>
+  <tbody>
+    {%- for lead in leads %}
+    <tr>
+      <th scope="row" class="lead-who">
+        <a class="lead-name" href="/admin/prospek/{{ lead.id }}">{{ lead.name }}</a>
+        <span class="lead-store">{{ lead.store }}</span>
+        {%- if let Some(email) = lead.email %}
+        <span class="lead-email">{{ email }}</span>
+        {%- endif %}
+        {%- if !lead.notes.is_empty() %}
+        <span class="lead-notes">{{ lead.notes }}</span>
+        {%- endif %}
+      </th>
+      <td data-label="WhatsApp" class="lead-number">{{ lead.whatsapp }}</td>
+      {%- if trial %}
+      <td data-label="Unduh terakhir">
+        {%- if let Some(download) = lead.download %}{{ download }}{% else %}<span class="muted">-</span>{% endif -%}
+      </td>
+      <td data-label="{{ days_heading }}" class="col-days">
+        <span class="days{% if lead.ending %} days-ending{% endif %}">{{ lead.days }}</span>
+        {%- if let Some(note) = lead.day_note %}
+        <span class="day-note">{{ note }}</span>
+        {%- endif %}
+      </td>
+      {%- else %}
+      <td data-label="Daftar terakhir">{{ lead.signup }}</td>
+      {%- endif %}
+      <td data-label="Status"><span class="status-tag">{{ lead.status_label }}</span></td>
+      <td data-label="Sumber">
+        {%- if let Some(source) = lead.source %}{{ source }}{% else %}<span class="muted">-</span>{% endif -%}
+      </td>
+      <td class="lead-actions">
+        <a class="chat-link" href="{{ lead.chat_link }}" target="_blank" rel="noopener noreferrer"
+           title="Pesan {{ lead.stage_label }}">Chat WhatsApp<span class="visually-hidden"> dengan {{ lead.name }} (tab baru)</span></a>
+        <a class="edit-link" href="/admin/prospek/{{ lead.id }}">Ubah<span class="visually-hidden"> {{ lead.name }}</span></a>
+      </td>
+    </tr>
+    {%- endfor %}
+  </tbody>
+</table>
+{% endif %}
 {% endblock %}

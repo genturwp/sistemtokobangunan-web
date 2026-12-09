@@ -1,6 +1,7 @@
 //! `stb-web` binary: `serve`, the owner's commands `waitlist-export` and `backup`, the
 //! licence server commands `licence-*` (ADR-0105 §6) and the back-office account commands
-//! `admin-*` (ADR-0124 §1). See [`USAGE`].
+//! `admin-*` (ADR-0124 §1), and the daily lead cleanup `lead-expire` (ADR-0126 §5). See
+//! [`USAGE`].
 
 use std::io::{self, BufRead as _, IsTerminal as _, Write as _};
 use std::net::SocketAddr;
@@ -23,6 +24,7 @@ use tracing_subscriber::EnvFilter;
 const USAGE: &str = "usage: stb-web serve
        stb-web waitlist-export <file.csv>
        stb-web backup <dest.db>
+       stb-web lead-expire
        stb-web licence-create --edition <lite|standard|pro> --store <name> [--buyer <name>]
                               [--whatsapp <no>] [--update-until YYYY-MM-DD]
        stb-web licence-show <key>
@@ -54,6 +56,10 @@ fn main() -> ExitCode {
         ["backup", dest] => {
             init_tracing(true);
             backup(Path::new(dest))
+        }
+        ["lead-expire"] => {
+            init_tracing(true);
+            lead_expire()
         }
         [name, ..] if name.starts_with("licence-") => {
             init_tracing(true);
@@ -116,6 +122,23 @@ fn backup(dest: &Path) -> ExitCode {
     match result {
         Ok(()) => {
             println!("backup written to {}", dest.display());
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `lead-expire`: deletes the leads past retention; prints only `deleted N leads`.
+fn lead_expire() -> ExitCode {
+    let result = open_database_from_env().and_then(|db| {
+        admin_cli::lead_expire(&db, OffsetDateTime::now_utc()).map_err(|error| error.to_string())
+    });
+    match result {
+        Ok(deleted) => {
+            println!("deleted {deleted} leads");
             ExitCode::SUCCESS
         }
         Err(error) => {

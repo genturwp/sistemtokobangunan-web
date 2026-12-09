@@ -1,0 +1,38 @@
+{% extends "admin/base.html" %}
+{#- The follow-up message templates (RFC-0008 §5, ADR-0126 §4). One form per stage, in the
+    order of the trial, so a refusal shows under the text it is about and the rest stay as
+    stored. Each stage says when it is used (ruling W11). -#}
+
+{% block title %}Pesan WhatsApp{% endblock %}
+{% block current_pesan %}aria-current="page"{% endblock %}
+
+{% block content %}
+<h1>Pesan WhatsApp</h1>
+<p class="page-lead">Teks yang terbuka saat menekan Chat WhatsApp di Prospek. Tahapnya dipilih menurut hari trial prospek. {{ placeholders }} Contoh: {nama} menjadi nama prospek, {sisa_hari} menjadi sisa hari trial (atau - bila belum mengunduh).</p>
+
+{% if let Some(done) = done %}
+<p class="notice" role="status">{{ done }}</p>
+{% endif %}
+
+<ol class="stage-list">
+  {%- for s in stages %}
+  <li class="stage" id="{{ s.stage }}">
+    <form method="post" action="/admin/prospek/pesan" novalidate>
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="stage" value="{{ s.stage }}">
+      <div class="field">
+        <label for="text-{{ s.stage }}"><span class="stage-name">{{ s.label }}</span></label>
+        <p class="field-hint stage-when" id="when-{{ s.stage }}">{{ s.when }}</p>
+        {%- if let Some(error) = s.error %}
+        <p class="field-error" role="alert" id="error-{{ s.stage }}">{{ error }}</p>
+        {%- endif %}
+        <textarea id="text-{{ s.stage }}" name="text" rows="4" maxlength="{{ max_chars }}"
+                  aria-describedby="when-{{ s.stage }}{% if s.error.is_some() %} error-{{ s.stage }}{% endif %}"
+                  {%- if s.error.is_some() %} aria-invalid="true" autofocus{% endif %}>{{ s.text }}</textarea>
+      </div>
+      <button type="submit" class="button-secondary">Simpan {{ s.label }}</button>
+    </form>
+  </li>
+  {%- endfor %}
+</ol>
+{% endblock %}

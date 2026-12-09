@@ -252,7 +252,7 @@ fn shown_size(bytes: i64) -> String {
 }
 
 /// A stored time in Jakarta time (WIB), `9 Des 2026 10.04 WIB`; the stored text if unreadable.
-fn shown_time(stored: &str) -> String {
+pub(super) fn shown_time(stored: &str) -> String {
     const MONTHS: [&str; 12] = [
         "Jan", "Feb", "Mar", "Apr", "Mei", "Jun", "Jul", "Agu", "Sep", "Okt", "Nov", "Des",
     ];
