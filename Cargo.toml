@@ -22,15 +22,21 @@ name = "stb-signer"
 path = "src/bin/stb-signer.rs"
 
 [dependencies]
+# Back-office passwords: Argon2id with the crate's defaults, the app's version (ADR-0123, ADR-0124).
+argon2 = "0.6.0"
 askama = "0.16.1"
 axum = "0.8.9"
 # Licence keys from the operating system's random source (ADR-0105 §8).
 getrandom = "0.4.3"
+# HMAC-SHA-1 for the back office's TOTP codes (RFC 6238; ADR-0123), on the digest 0.11 line.
+hmac = "0.13"
 rusqlite = { version = "0.41.1", features = ["bundled", "backup"] }
 serde = { version = "1.0.229", features = ["derive"] }
 # The signer's one-line JSON protocol (plan 27 ruling Z14; already in the build through the
 # licence crate and axum).
 serde_json = "1.0.154"
+# TOTP's hash (RFC 6238; ADR-0123), on the digest 0.11 line.
+sha1 = "0.11"
 # SHA-256 of each signed payload in the signer's log (ruling Z14; already in the build through
 # the licence crate).
 sha2 = "0.11.1"
@@ -48,3 +54,11 @@ http-body-util = "0.1.5"
 # Temporary databases and sockets in tests (plan 27 ruling Z14).
 tempfile = "3.27.0"
 tower = { version = "0.5.3", features = ["util"] }
+
+# Tests hash and verify back-office passwords (Argon2id, 19 MiB, 2 passes); unoptimised, those
+# crates dominate the suite's run time. Optimise them in dev builds only, as the app does.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

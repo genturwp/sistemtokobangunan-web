@@ -1,12 +1,15 @@
-//! `stb-web` binary: `serve`, the owner's commands `waitlist-export` and `backup`, and the
-//! licence server commands `licence-*` (ADR-0105 §6). See [`USAGE`].
+//! `stb-web` binary: `serve`, the owner's commands `waitlist-export` and `backup`, the
+//! licence server commands `licence-*` (ADR-0105 §6) and the back-office account commands
+//! `admin-*` (ADR-0124 §1). See [`USAGE`].
 
+use std::io::{self, BufRead as _, IsTerminal as _, Write as _};
 use std::net::SocketAddr;
 use std::path::Path;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode, Stdio};
 use std::sync::Arc;
 
-use stb_web::admin_cli::{self, LicenceCommand};
+use stb_web::admin_cli::{self, LicenceCommand, Prompt};
+use stb_web::auth::totp;
 use stb_web::config::{self, Config};
 use stb_web::db::Db;
 use stb_web::licence::How;
@@ -27,7 +30,10 @@ const USAGE: &str = "usage: stb-web serve
        stb-web licence-block <key>
        stb-web licence-unblock <key>
        stb-web licence-sign-request <code> <out.lic> [--force]
-       stb-web licence-open <file>";
+       stb-web licence-open <file>
+       stb-web admin-create <username>
+       stb-web admin-reset-password <username>
+       stb-web admin-reset-totp <username>";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -52,6 +58,13 @@ fn main() -> ExitCode {
         [name, ..] if name.starts_with("licence-") => {
             init_tracing(true);
             licence(&args.iter().map(String::as_str).collect::<Vec<_>>())
+        }
+        [
+            command @ ("admin-create" | "admin-reset-password" | "admin-reset-totp"),
+            username,
+        ] => {
+            init_tracing(true);
+            account(command, username)
         }
         _ => {
             eprintln!("{USAGE}");
@@ -243,6 +256,134 @@ fn run_licence(command: LicenceCommand) -> Result<(), String> {
         LicenceCommand::Open(_) => {}
     }
     Ok(())
+}
+
+/// A back-office account command (ADR-0124 §1): prompts and messages go to stderr, the TOTP
+/// secret to stdout; a refusal or failure goes to stderr with exit 1.
+fn account(command: &str, username: &str) -> ExitCode {
+    match run_account(command, username) {
+        Ok(message) => {
+            eprintln!("{message}");
+            ExitCode::SUCCESS
+        }
+        Err(error) => {
+            eprintln!("error: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_account(command: &str, username: &str) -> Result<String, String> {
+    let db = open_database_from_env()?;
+    let now = OffsetDateTime::now_utc();
+    let mut prompt = TerminalPrompt;
+    let mut out = io::stdout();
+    let failed = |error: admin_cli::AdminError| error.to_string();
+    let new_secret = || {
+        totp::new_secret()
+            .map_err(|error| format!("the operating system gave no random bytes: {error}"))
+    };
+    match command {
+        "admin-create" => {
+            admin_cli::admin_create(&db, username, new_secret()?, &mut prompt, &mut out, now)
+                .map_err(failed)?;
+            Ok(format!("account {username} created"))
+        }
+        "admin-reset-password" => {
+            admin_cli::admin_reset_password(&db, username, &mut prompt, now).map_err(failed)?;
+            Ok(format!(
+                "password of {username} changed; its sessions are ended"
+            ))
+        }
+        _ => {
+            admin_cli::admin_reset_totp(&db, username, new_secret()?, &mut prompt, &mut out, now)
+                .map_err(failed)?;
+            Ok(format!(
+                "authenticator key of {username} changed; its sessions are ended"
+            ))
+        }
+    }
+}
+
+/// The account commands' prompts on the terminal (ruling W1): labels on stderr, answers from
+/// stdin. A password is read with echo off (`stty -echo`), turned back on afterwards, also on
+/// error. When stdin is not a terminal, plain lines are read, so a script can answer.
+struct TerminalPrompt;
+
+impl Prompt for TerminalPrompt {
+    fn secret(&mut self, label: &str) -> io::Result<String> {
+        if !io::stdin().is_terminal() {
+            return self.line(label);
+        }
+        show(label)?;
+        let line = {
+            let _echo_off = EchoOff::new()?;
+            read_line()
+        };
+        // The typed newline was not echoed.
+        eprintln!();
+        line
+    }
+
+    fn line(&mut self, label: &str) -> io::Result<String> {
+        show(label)?;
+        read_line()
+    }
+}
+
+fn show(label: &str) -> io::Result<()> {
+    let mut stderr = io::stderr();
+    stderr.write_all(label.as_bytes())?;
+    stderr.flush()
+}
+
+/// One line of stdin without its line ending; the end of input is an error.
+fn read_line() -> io::Result<String> {
+    let mut line = String::new();
+    if io::stdin().lock().read_line(&mut line)? == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "no more input",
+        ));
+    }
+    if line.ends_with('\n') {
+        line.pop();
+        if line.ends_with('\r') {
+            line.pop();
+        }
+    }
+    Ok(line)
+}
+
+/// Terminal echo off while it lives; `stty echo` again when dropped.
+struct EchoOff;
+
+impl EchoOff {
+    fn new() -> io::Result<EchoOff> {
+        stty("-echo")?;
+        Ok(EchoOff)
+    }
+}
+
+impl Drop for EchoOff {
+    fn drop(&mut self) {
+        if let Err(error) = stty("echo") {
+            eprintln!("warning: cannot turn the terminal echo back on ({error}); run `stty echo`");
+        }
+    }
+}
+
+/// Runs `stty <setting>` on the terminal of stdin (inherited).
+fn stty(setting: &str) -> io::Result<()> {
+    let status = Command::new("stty")
+        .arg(setting)
+        .stdin(Stdio::inherit())
+        .status()?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(io::Error::other(format!("stty {setting} failed: {status}")))
+    }
 }
 
 fn serve() -> ExitCode {
