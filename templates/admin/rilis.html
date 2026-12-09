@@ -1,0 +1,220 @@
+{% extends "admin/base.html" %}
+{#- Rilis (RFC-0008 §3, ADR-0125). The list first, the upload form beside it from 1024 px and
+    under it on a phone. Consequential actions ('Jadikan Publik', 'Tarik', 'Hapus', a pilot
+    that replaces another) open a confirmation in <details>, so they work without script.
+    The pilot address appears only in the answer to 'Jadikan Pilot' (ruling W3). -#}
+
+{% block title %}Rilis{% endblock %}
+{% block current_rilis %}aria-current="page"{% endblock %}
+
+{% block content %}
+<h1>Rilis</h1>
+<p class="page-lead">Draf belum dibagikan ke siapa pun. Pilot hanya terbuka lewat alamat khusus untuk toko pilot. Publik tampil di beranda sebagai Coba Gratis.</p>
+
+{% if let Some(pilot) = pilot %}
+<section class="pilot-panel" aria-labelledby="pilot-title">
+  <h2 id="pilot-title">Alamat pilot untuk {{ pilot.version }}</h2>
+  <p class="pilot-note">{{ pilot_note }}</p>
+  <label for="pilot-address">Kirim alamat ini ke toko pilot lewat WhatsApp</label>
+  <div class="copy-row">
+    <input type="text" id="pilot-address" value="{{ pilot.address }}" readonly spellcheck="false">
+    <button type="button" class="button-secondary" data-copy="pilot-address">Salin alamat</button>
+  </div>
+  <p class="copy-status" id="copy-status" role="status"></p>
+</section>
+{% endif %}
+
+{% if let Some(done) = done %}
+<p class="notice" role="status">{{ done }}</p>
+{% endif %}
+{% if let Some(refusal) = refusal %}
+<p class="form-alert" role="alert">{{ refusal }}</p>
+{% endif %}
+
+<div class="rilis-layout">
+<section class="release-section" aria-labelledby="list-title">
+  <h2 id="list-title">Daftar rilis</h2>
+  {% if releases.is_empty() %}
+  <p class="empty-note">Belum ada rilis. Unggah installer pertama lewat formulir Unggah installer.</p>
+  {% else %}
+  <ul class="release-list">
+    {% for r in releases %}
+    <li class="release state-{{ r.state.code() }}">
+      <div class="release-head">
+        <h3>{{ r.version }}</h3>
+        <span class="state-badge">{{ r.state.label() }}</span>
+      </div>
+      <p class="state-explain">
+        {%- match r.state -%}
+        {%- when RState::Draf -%}Belum dibagikan.
+        {%- when RState::Pilot -%}Terbuka lewat alamat pilot.
+        {%- when RState::Publik -%}Ditawarkan di beranda.
+        {%- endmatch -%}
+      </p>
+      {% if !r.notes.is_empty() %}
+      <p class="release-notes">{{ r.notes }}</p>
+      {% endif %}
+      <dl class="release-meta">
+        <div><dt>Diunggah</dt><dd>{{ r.uploaded }}</dd></div>
+        <div><dt>Status sejak</dt><dd>{{ r.changed }}</dd></div>
+        <div><dt>Ukuran</dt><dd>{{ r.size }}</dd></div>
+        <div><dt>Unduhan</dt><dd>{{ r.downloads }}</dd></div>
+        <div class="hash"><dt>SHA-256</dt><dd><code>{{ r.sha256 }}</code></dd></div>
+      </dl>
+      <div class="release-actions">
+        {%- match r.state %}
+        {%- when RState::Draf %}
+        {%- if let Some(other) = pilot_version %}
+        <details class="confirm">
+          <summary>Jadikan Pilot</summary>
+          <div class="confirm-body">
+            <p>Pilot sekarang, {{ other }}, kembali ke Draf dan alamat pilotnya berhenti bekerja.</p>
+            <form method="post" action="/admin/rilis/{{ r.id }}/pilot">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <button type="submit">Ya, jadikan Pilot</button>
+            </form>
+          </div>
+        </details>
+        {%- else %}
+        <form method="post" action="/admin/rilis/{{ r.id }}/pilot">
+          <input type="hidden" name="csrf" value="{{ csrf }}">
+          <button type="submit" class="button-secondary">Jadikan Pilot</button>
+        </form>
+        {%- endif %}
+        <details class="confirm">
+          <summary>Jadikan Publik</summary>
+          <div class="confirm-body">
+            <p>Beranda akan menawarkan Coba Gratis dengan versi {{ r.version }}.
+              {%- if let Some(other) = publik_version %} Rilis Publik sekarang, {{ other }}, kembali ke Draf.{% endif %}</p>
+            <form method="post" action="/admin/rilis/{{ r.id }}/publik">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <button type="submit">Ya, jadikan Publik</button>
+            </form>
+          </div>
+        </details>
+        <details class="confirm confirm-danger">
+          <summary>Hapus</summary>
+          <div class="confirm-body">
+            <p>Hapus {{ r.version }} beserta file installernya? Ini tidak bisa dibatalkan.</p>
+            <form method="post" action="/admin/rilis/{{ r.id }}/hapus">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <button type="submit" class="button-danger">Ya, hapus</button>
+            </form>
+          </div>
+        </details>
+        {%- when RState::Pilot %}
+        <details class="confirm">
+          <summary>Alamat baru</summary>
+          <div class="confirm-body">
+            <p>Alamat pilot yang lama berhenti bekerja. Kirim alamat baru ke semua toko pilot.</p>
+            <form method="post" action="/admin/rilis/{{ r.id }}/pilot">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <button type="submit">Ya, buat alamat baru</button>
+            </form>
+          </div>
+        </details>
+        <details class="confirm">
+          <summary>Jadikan Publik</summary>
+          <div class="confirm-body">
+            <p>Beranda akan menawarkan Coba Gratis dengan versi {{ r.version }}, dan alamat pilotnya berhenti bekerja.
+              {%- if let Some(other) = publik_version %} Rilis Publik sekarang, {{ other }}, kembali ke Draf.{% endif %}</p>
+            <form method="post" action="/admin/rilis/{{ r.id }}/publik">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <button type="submit">Ya, jadikan Publik</button>
+            </form>
+          </div>
+        </details>
+        <details class="confirm">
+          <summary>Tarik</summary>
+          <div class="confirm-body">
+            <p>Tarik {{ r.version }} ke Draf? Alamat pilotnya berhenti bekerja dan tautan unduhan yang belum dipakai tidak berlaku lagi.</p>
+            <form method="post" action="/admin/rilis/{{ r.id }}/tarik">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <button type="submit">Ya, tarik ke Draf</button>
+            </form>
+          </div>
+        </details>
+        {%- when RState::Publik %}
+        <details class="confirm">
+          <summary>Tarik</summary>
+          <div class="confirm-body">
+            <p>Tarik {{ r.version }} ke Draf? Beranda kembali ke daftar tunggu dan tautan unduhan yang belum dipakai tidak berlaku lagi.</p>
+            <form method="post" action="/admin/rilis/{{ r.id }}/tarik">
+              <input type="hidden" name="csrf" value="{{ csrf }}">
+              <button type="submit">Ya, tarik ke Draf</button>
+            </form>
+          </div>
+        </details>
+        {%- endmatch %}
+      </div>
+    </li>
+    {% endfor %}
+  </ul>
+  {% endif %}
+</section>
+
+<section class="upload-section" aria-labelledby="upload-title">
+  <h2 id="upload-title">Unggah installer</h2>
+  <p class="upload-note">{{ signed_only }}</p>
+  {% if let Some(error) = error %}
+  <p class="form-alert" role="alert" id="upload-error">{{ error.message }}</p>
+  {% endif %}
+  <form method="post" action="/admin/rilis" enctype="multipart/form-data" data-busy="Mengunggah…" novalidate>
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <div class="field">
+      <label for="version">Versi</label>
+      <input type="text" id="version" name="version" value="{{ version }}" maxlength="32"
+             autocomplete="off" autocapitalize="none" spellcheck="false" required
+             aria-describedby="{% if self.invalid("version") %}upload-error {% endif %}version-hint"
+             {%- if self.invalid("version") %} aria-invalid="true" autofocus{% endif %}>
+      <p class="field-hint" id="version-hint">Contoh: 1.0.0 atau 1.0.0-beta.1. Satu versi hanya sekali.</p>
+    </div>
+    <div class="field">
+      <label for="notes">Catatan rilis (boleh kosong)</label>
+      <textarea id="notes" name="notes" rows="4" maxlength="{{ max_notes }}"
+                aria-describedby="{% if self.invalid("notes") %}upload-error {% endif %}notes-hint"
+                {%- if self.invalid("notes") %} aria-invalid="true" autofocus{% endif %}>{{ notes }}</textarea>
+      <p class="field-hint" id="notes-hint">Paling banyak 2.000 karakter.</p>
+    </div>
+    <div class="field">
+      <label for="file">File installer (.exe)</label>
+      <input type="file" id="file" name="file" accept=".exe" required
+             aria-describedby="{% if self.invalid("file") %}upload-error {% endif %}file-hint"
+             {%- if self.invalid("file") %} aria-invalid="true" autofocus{% endif %}>
+      <p class="field-hint" id="file-hint">Paling besar 25 MB. Tersimpan sebagai Draf; belum dibagikan.</p>
+    </div>
+    <button type="submit">Unggah sebagai Draf</button>
+  </form>
+</section>
+</div>
+
+<script>
+document.querySelectorAll("[data-copy]").forEach(function (button) {
+  button.addEventListener("click", function () {
+    var input = document.getElementById(button.getAttribute("data-copy"));
+    var status = document.getElementById("copy-status");
+    input.focus();
+    input.select();
+    var copied = function () { status.textContent = "Alamat disalin."; };
+    var failed = function () { status.textContent = "Tidak bisa menyalin otomatis. Alamat sudah dipilih: tekan Ctrl+C."; };
+    if (navigator.clipboard && window.isSecureContext) {
+      navigator.clipboard.writeText(input.value).then(copied, failed);
+    } else {
+      failed();
+    }
+  });
+});
+document.querySelectorAll("form[data-busy]").forEach(function (form) {
+  var button = form.querySelector("button[type=submit]");
+  var label = button.textContent;
+  form.addEventListener("submit", function () {
+    button.disabled = true;
+    button.textContent = form.getAttribute("data-busy");
+  });
+  window.addEventListener("pageshow", function () {
+    button.disabled = false;
+    button.textContent = label;
+  });
+});
+</script>
+{% endblock %}

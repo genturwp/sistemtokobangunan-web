@@ -80,6 +80,7 @@ fn config() -> Config {
         contact_email: "kontak@example.test".to_string(),
         signer_socket: PathBuf::from("/nonexistent/stb-signer.sock"),
         licence_public_key: public_key(&SEED),
+        releases_dir: PathBuf::from("/nonexistent/stb-web-releases"),
     }
 }
 

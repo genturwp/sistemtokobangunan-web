@@ -2,10 +2,12 @@
 //! [`AdminSession`] every admin page requires, the CSRF check of every admin `POST`, and the
 //! headers of every admin answer (ruling W12).
 
+pub mod rilis;
 pub mod signin;
 
 use askama::Template;
 use axum::Router;
+use axum::extract::DefaultBodyLimit;
 use axum::extract::FromRequestParts;
 use axum::http::request::Parts;
 use axum::http::{HeaderValue, Method, StatusCode, header};
@@ -30,6 +32,17 @@ pub fn routes() -> Router<AppState> {
         .route(SIGNIN_PATH, get(signin::form).post(signin::submit))
         .route("/admin/keluar", post(signin::sign_out))
         .route(HOME_PATH, get(prospek))
+        // Only the upload raises axum's body limit (RFC-0008 §3).
+        .route(
+            rilis::PATH,
+            get(rilis::page)
+                .post(rilis::upload)
+                .layer(DefaultBodyLimit::max(rilis::BODY_LIMIT)),
+        )
+        .route("/admin/rilis/{id}/pilot", post(rilis::pilot))
+        .route("/admin/rilis/{id}/publik", post(rilis::publik))
+        .route("/admin/rilis/{id}/tarik", post(rilis::tarik))
+        .route("/admin/rilis/{id}/hapus", post(rilis::hapus))
         .layer(middleware::map_response(no_store))
 }
 

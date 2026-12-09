@@ -23,6 +23,8 @@ pub struct Config {
     /// The Ed25519 public key of `kid` 1 (`STB_LICENCE_PUBLIC_KEY`, base32): every signature the
     /// signer returns is checked with it before it is answered (plan 27 ruling Z21).
     pub licence_public_key: [u8; 32],
+    /// Where *Rilis* keeps the uploaded installers (`STB_RELEASES_DIR`; ADR-0125 §4).
+    pub releases_dir: PathBuf,
 }
 
 /// Why the configuration could not be read. Each variant names the variable.
@@ -37,6 +39,9 @@ pub enum ConfigError {
 /// Address used when `STB_BIND` is not set.
 const DEFAULT_BIND: &str = "127.0.0.1:8080";
 
+/// Installer folder used when `STB_RELEASES_DIR` is not set (ADR-0125 §4).
+pub const DEFAULT_RELEASES_DIR: &str = "/var/lib/stb-web/releases";
+
 impl Config {
     /// Reads the configuration through `get`, which returns the value of a variable or `None`.
     ///
@@ -50,6 +55,9 @@ impl Config {
     /// `STB_SIGNER_SOCKET` and `STB_LICENCE_PUBLIC_KEY` are required too. The public key is
     /// Crockford base32 (as `stb-signer keygen` prints it) of exactly 32 bytes; anything else is
     /// invalid.
+    ///
+    /// `STB_RELEASES_DIR` defaults to [`DEFAULT_RELEASES_DIR`]; an empty or whitespace-only
+    /// value counts as unset. Whether it exists is checked by `serve` (ruling W13).
     pub fn from_vars(get: impl Fn(&str) -> Option<String>) -> Result<Config, ConfigError> {
         let required = |name: &'static str| required(&get, name);
 
@@ -71,6 +79,11 @@ impl Config {
             return Err(ConfigError::Invalid("STB_CONTACT_EMAIL"));
         }
         let (signer_socket, licence_public_key) = signer_from_vars(&get)?;
+        let releases_dir = PathBuf::from(
+            get("STB_RELEASES_DIR")
+                .filter(|value| !value.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_RELEASES_DIR.to_string()),
+        );
 
         Ok(Config {
             bind,
@@ -80,6 +93,7 @@ impl Config {
             contact_email,
             signer_socket,
             licence_public_key,
+            releases_dir,
         })
     }
 
@@ -203,6 +217,29 @@ mod tests {
         assert_eq!(config.base_url, "https://sistemtokobangunan.com");
         assert_eq!(config.whatsapp_number, "6281234567890");
         assert_eq!(config.contact_email, "sistemtokobangunan@gmail.com");
+    }
+
+    #[test]
+    fn releases_dir_is_read_or_defaults() {
+        let base = [
+            ("STB_SIGNER_SOCKET", "/run/stb-signer/signer.sock"),
+            ("STB_LICENCE_PUBLIC_KEY", TEST_PUBLIC_KEY),
+            ("STB_DATABASE_PATH", "/tmp/x.db"),
+            ("STB_BASE_URL", "https://sistemtokobangunan.com"),
+            ("STB_WHATSAPP_NUMBER", "6281234567890"),
+            ("STB_CONTACT_EMAIL", "sistemtokobangunan@gmail.com"),
+        ];
+        let config = Config::from_vars(vars(&base)).unwrap();
+        assert_eq!(
+            config.releases_dir,
+            PathBuf::from("/var/lib/stb-web/releases")
+        );
+        for (value, expected) in [("/srv/rilis", "/srv/rilis"), (" ", DEFAULT_RELEASES_DIR)] {
+            let mut pairs = base.to_vec();
+            pairs.push(("STB_RELEASES_DIR", value));
+            let config = Config::from_vars(vars(&pairs)).unwrap();
+            assert_eq!(config.releases_dir, PathBuf::from(expected), "{value:?}");
+        }
     }
 
     #[test]

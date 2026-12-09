@@ -19,7 +19,11 @@ const THROTTLED: &str = "Terlalu banyak percobaan. Coba lagi nanti.";
 const CLIENT: &str = "203.0.113.7";
 
 fn make_app(db: &Db, clock: &Arc<TestClock>) -> axum::Router {
-    router(test_state(db.clone(), clock.clone()))
+    router(test_state(
+        db.clone(),
+        std::path::Path::new("/nonexistent/stb-web-releases"),
+        clock.clone(),
+    ))
 }
 
 fn sha256_hex(text: &str) -> String {

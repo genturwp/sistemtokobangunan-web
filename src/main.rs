@@ -395,6 +395,15 @@ fn serve() -> ExitCode {
         }
     };
 
+    // Ruling W13: the installers' folder must exist before the server starts.
+    if !config.releases_dir.is_dir() {
+        tracing::error!(
+            path = %config.releases_dir.display(),
+            "STB_RELEASES_DIR is not an existing directory; create it before starting"
+        );
+        return ExitCode::FAILURE;
+    }
+
     let db = match Db::open(&config.database_path) {
         Ok(db) => db,
         Err(error) => {

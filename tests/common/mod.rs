@@ -2,7 +2,7 @@
 
 #![allow(dead_code)] // Each test binary uses its own subset.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -63,13 +63,18 @@ pub fn config() -> Config {
         contact_email: "kontak@example.test".to_string(),
         signer_socket: PathBuf::from("/nonexistent/stb-signer.sock"),
         licence_public_key: [1; 32],
+        releases_dir: PathBuf::from("/nonexistent/stb-web-releases"),
     }
 }
 
-/// The application state over `db` at `clock`'s time, with fresh limits.
-pub fn test_state(db: Db, clock: Arc<TestClock>) -> AppState {
+/// The application state over `db` at `clock`'s time, with fresh limits and installers in
+/// `releases_dir`.
+pub fn test_state(db: Db, releases_dir: &Path, clock: Arc<TestClock>) -> AppState {
     AppState {
-        config: Arc::new(config()),
+        config: Arc::new(Config {
+            releases_dir: releases_dir.to_path_buf(),
+            ..config()
+        }),
         db,
         licence: LicenceApi::new(Arc::new(TestSigner { seed: [7; 32] }), clock.clone()),
         clock,
@@ -122,6 +127,32 @@ pub async fn send(app: &Router, request: Request<Body>) -> Answer {
         status,
         headers,
         body: String::from_utf8(body.to_vec()).unwrap(),
+    }
+}
+
+/// One answer with its body as bytes (a download).
+pub struct RawAnswer {
+    pub status: StatusCode,
+    pub headers: HeaderMap,
+    pub body: Vec<u8>,
+}
+
+impl RawAnswer {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.get(name).map(|value| value.to_str().unwrap())
+    }
+}
+
+/// Sends `request` to `app` and keeps the body as bytes.
+pub async fn send_raw(app: &Router, request: Request<Body>) -> RawAnswer {
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let headers = response.headers().clone();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    RawAnswer {
+        status,
+        headers,
+        body: body.to_vec(),
     }
 }
 

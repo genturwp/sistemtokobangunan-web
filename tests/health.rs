@@ -21,6 +21,7 @@ fn test_state() -> AppState {
             contact_email: "kontak@example.test".to_string(),
             signer_socket: PathBuf::from("/nonexistent/stb-signer.sock"),
             licence_public_key: [1; 32],
+            releases_dir: PathBuf::from("/nonexistent/stb-web-releases"),
         }),
         db: Db::open_in_memory().unwrap(),
         licence: LicenceApi::new(

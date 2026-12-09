@@ -1,6 +1,7 @@
 //! HTTP routes.
 
 pub mod admin;
+pub mod download;
 pub mod licence_api;
 pub mod pages;
 pub mod rate_limit;
@@ -78,6 +79,7 @@ pub fn router(state: AppState) -> Router {
         .route("/privasi", get(pages::privacy))
         .route("/waitlist", post(waitlist::submit))
         .route(waitlist::THANKS_PATH, get(waitlist::thanks))
+        .route("/unduh/{token}", get(download::download))
         .route("/healthz", get(healthz))
         .nest_service("/static", ServeDir::new("static"))
         .fallback(pages::not_found)
