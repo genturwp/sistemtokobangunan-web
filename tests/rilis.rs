@@ -25,6 +25,7 @@ const TOO_LARGE: &str = "File lebih dari 25 MB.";
 const NOT_EXE: &str = "File bukan program Windows (.exe).";
 const GONE: &str = "Tautan unduhan ini sudah dipakai atau sudah tidak berlaku.";
 const PILOT_NOTE: &str = "Simpan alamat ini. Alamat hanya ditampilkan sekali.";
+const NO_RELOAD: &str = "Jangan muat ulang halaman ini.";
 const PILOT_PREFIX: &str = "https://example.test/coba-gratis/pilot/";
 
 struct Fixture {
@@ -449,6 +450,19 @@ async fn pilot_shows_the_address_once() {
     assert_eq!(answer.status, StatusCode::OK, "{}", answer.body);
     assert_eq!(answer.header("cache-control"), Some("no-store"));
     assert!(answer.body.contains(PILOT_NOTE));
+    // A reload re-posts and makes a new address, silently ending the one just sent: the panel
+    // says so in a polite live region, next to the note.
+    assert!(answer.body.contains(NO_RELOAD), "{}", answer.body);
+    let region = answer
+        .body
+        .find(r#"aria-live="polite""#)
+        .expect("a live region");
+    let note = answer.body.find(PILOT_NOTE).unwrap();
+    let warning = answer.body.find(NO_RELOAD).unwrap();
+    assert!(
+        region < note && note < warning,
+        "the notes are inside the region"
+    );
     let code = pilot_code(&answer.body).expect("the pilot address");
     let row = &rows(&f.db)[0];
     assert_eq!(row.state, "pilot");
@@ -461,6 +475,7 @@ async fn pilot_shows_the_address_once() {
     assert_eq!(page.status, StatusCode::OK);
     assert!(!page.body.contains(&code));
     assert!(pilot_code(&page.body).is_none());
+    assert!(!page.body.contains(NO_RELOAD));
     assert!(page.body.contains("Alamat baru"), "{}", page.body);
 
     // 'Alamat baru': a new code; the old one finds nothing.

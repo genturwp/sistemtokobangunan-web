@@ -452,6 +452,20 @@ button {
   margin: 0 0 1rem;
 }
 
+/* The home page's closing offer while a release is Publik: one centred column, so the button
+   lines up with the trust and contact lines under it. */
+.signup-trial {
+  text-align: center;
+}
+
+/* 'Coba Gratis 14 Hari': the page's one primary action, a large touch target. Full width on a
+   phone; from 640 px as wide as its text, centred (below). */
+.cta {
+  min-height: 3rem;
+  padding: 0.875rem 1rem;
+  font-size: 1.125rem;
+}
+
 /* The system needs under the home page's button: quiet, it only sets expectations. */
 .needs {
   margin: 0.75rem 0 0;
@@ -522,8 +536,13 @@ button {
 }
 
 .pilot-note {
-  margin: 0 0 0.75rem;
+  margin: 0 0 0.25rem;
   font-weight: 700;
+}
+
+/* Why not to reload, right under the note: the first sentence carries it, the second says why. */
+.pilot-warning {
+  margin: 0 0 0.75rem;
 }
 
 .pilot-panel label {
@@ -803,6 +822,13 @@ button {
   .button-link {
     display: inline-block;
     padding: 0.75rem 2rem;
+  }
+
+  .cta {
+    display: block;
+    width: fit-content;
+    margin-inline: auto;
+    padding: 0.875rem 2.5rem;
   }
 
   .download-button {

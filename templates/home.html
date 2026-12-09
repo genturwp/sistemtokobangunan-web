@@ -29,7 +29,7 @@
   </ol>
 </section>
 
-<section class="signup" id="daftar">
+<section class="signup{% if trial_open %} signup-trial{% endif %}" id="daftar">
 {% if trial_open %}
   <h2>Coba sendiri di komputer toko Anda, gratis 14 hari.</h2>
   <p class="cta-lead">Isi formulir singkat, lalu unduh aplikasinya.</p>

@@ -50,6 +50,9 @@ pub const NOT_EXE: &str = "File bukan program Windows (.exe).";
 pub const SIGNED_ONLY: &str = "Unggah hanya installer yang sudah ditandatangani (code signing).";
 /// Under the pilot address (ruling W3).
 pub const PILOT_NOTE: &str = "Simpan alamat ini. Alamat hanya ditampilkan sekali.";
+/// Next to [`PILOT_NOTE`]: a reload posts again and makes a new code, so the address just sent
+/// to the stores would stop without a word.
+pub const NO_RELOAD: &str = "Jangan muat ulang halaman ini.";
 
 const BAD_VERSION: &str =
     "Versi harus seperti 1.0.0 atau 1.0.0-beta.1 (paling banyak 32 karakter).";
@@ -119,6 +122,7 @@ pub struct RilisTemplate {
     pub publik_version: Option<String>,
     pub signed_only: &'static str,
     pub pilot_note: &'static str,
+    pub no_reload: &'static str,
     pub max_notes: usize,
 }
 
@@ -219,6 +223,7 @@ async fn render(state: &AppState, session: Session, extra: Extra, status: Status
         pilot: extra.pilot,
         signed_only: SIGNED_ONLY,
         pilot_note: PILOT_NOTE,
+        no_reload: NO_RELOAD,
         max_notes: MAX_NOTES_CHARS,
     });
     if response.status() == StatusCode::OK {

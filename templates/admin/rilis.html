@@ -14,7 +14,10 @@
 {% if let Some(pilot) = pilot %}
 <section class="pilot-panel" aria-labelledby="pilot-title">
   <h2 id="pilot-title">Alamat pilot untuk {{ pilot.version }}</h2>
-  <p class="pilot-note">{{ pilot_note }}</p>
+  <div class="pilot-notes" aria-live="polite">
+    <p class="pilot-note">{{ pilot_note }}</p>
+    <p class="pilot-warning"><strong>{{ no_reload }}</strong> Memuat ulang membuat alamat baru, dan alamat di bawah ini berhenti bekerja.</p>
+  </div>
   <label for="pilot-address">Kirim alamat ini ke toko pilot lewat WhatsApp</label>
   <div class="copy-row">
     <input type="text" id="pilot-address" value="{{ pilot.address }}" readonly spellcheck="false">

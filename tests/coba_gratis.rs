@@ -227,6 +227,22 @@ async fn coba_gratis_waits_for_a_publik_release() {
     );
     assert!(!home.body.contains(WAITLIST_ACTION), "{}", home.body);
     assert!(home.body.contains(NEEDS), "{}", home.body);
+    // Every class on the button has a rule in the stylesheet (it once had none, and showed
+    // unstyled and off-centre).
+    let css = std::fs::read_to_string("static/site.css").unwrap();
+    let start = home.body.find(HOME_BUTTON).unwrap();
+    let tag = &home.body[home.body[..start].rfind("<a ").unwrap()..start];
+    let classes = tag
+        .split(r#"class=""#)
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .expect("the button's classes");
+    for class in classes.split_whitespace() {
+        assert!(
+            css.contains(&format!(".{class} {{")),
+            "no rule for .{class}"
+        );
+    }
     let page = send(&f.app, get("/coba-gratis?utm_source=google", None)).await;
     assert_eq!(page.status.as_u16(), 200);
     assert!(
