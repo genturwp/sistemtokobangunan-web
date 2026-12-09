@@ -336,11 +336,11 @@ async fn oversize_or_non_exe_upload_leaves_nothing() {
     assert!(files(f.dir.path()).is_empty());
     assert!(rows(&f.db).is_empty());
 
-    for empty in [&b""[..], &b"M"[..]] {
-        let answer = upload(&f, VERSION, "", empty).await;
-        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
-        assert!(answer.body.contains(NOT_EXE));
-    }
+    // One byte is not a Windows program; an empty part is no file at all
+    // (`an_empty_file_part_is_no_file`).
+    let answer = upload(&f, VERSION, "", b"M").await;
+    assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(answer.body.contains(NOT_EXE));
     assert!(files(f.dir.path()).is_empty());
     assert!(rows(&f.db).is_empty());
     assert!(actions(&f.db).is_empty());
@@ -750,4 +750,107 @@ async fn missing_file_is_404_and_keeps_the_token() {
     let answer = send_raw(&f.app, get(&format!("/unduh/{token}"), None)).await;
     assert_eq!(answer.status, StatusCode::OK);
     assert_eq!(answer.body, bytes);
+}
+
+#[tokio::test]
+async fn pilot_on_a_publik_release_is_refused() {
+    let f = fixture().await;
+    upload(&f, VERSION, "", &installer(2048)).await;
+    act(&f, 1, "publik").await;
+    let before_log = actions(&f.db);
+
+    let answer = act(&f, 1, "pilot").await;
+    assert_eq!(answer.status, StatusCode::CONFLICT, "{}", answer.body);
+    assert!(pilot_code(&answer.body).is_none());
+    assert!(!answer.body.contains(PILOT_NOTE));
+    let row = &rows(&f.db)[0];
+    assert_eq!((row.state.as_str(), &row.pilot_sha), ("publik", &None));
+    assert_eq!(actions(&f.db), before_log, "nothing logged");
+    // The home page still offers the trial.
+    let home = send(&f.app, get("/", None)).await;
+    assert!(home.body.contains("Coba Gratis 14 Hari"), "{}", home.body);
+}
+
+#[tokio::test]
+async fn fields_after_the_file_are_checked_too() {
+    let f = fixture().await;
+    let bytes = installer(2048);
+    let long_notes = "x".repeat(2001);
+    for (late, message) in [
+        (
+            Part::Text("version", "1.0.0 bukan versi"),
+            "Versi harus seperti",
+        ),
+        (Part::Text("notes", &long_notes), "2.000 karakter"),
+    ] {
+        let body = multipart(&[
+            Part::Text("csrf", &f.csrf),
+            Part::Text("version", VERSION),
+            Part::Text("notes", ""),
+            Part::File(&bytes),
+            late,
+        ]);
+        let answer = send(&f.app, upload_request(body, Some(&f.cookie))).await;
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{message}");
+        assert!(answer.body.contains(message), "{}", answer.body);
+        assert!(files(f.dir.path()).is_empty(), "{message}");
+        assert!(rows(&f.db).is_empty(), "{message}");
+    }
+    assert!(actions(&f.db).is_empty());
+
+    // A valid value after the file is the one stored.
+    let body = multipart(&[
+        Part::Text("csrf", &f.csrf),
+        Part::Text("version", VERSION),
+        Part::File(&bytes),
+        Part::Text("version", "1.0.1"),
+        Part::Text("notes", "Perbaikan cetak nota"),
+    ]);
+    let answer = send(&f.app, upload_request(body, Some(&f.cookie))).await;
+    assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.body);
+    let row = &rows(&f.db)[0];
+    assert_eq!(
+        (row.version.as_str(), row.notes.as_str()),
+        ("1.0.1", "Perbaikan cetak nota")
+    );
+}
+
+#[tokio::test]
+async fn an_empty_file_part_is_no_file() {
+    // A browser sends an empty `file` part when no file was chosen.
+    let f = fixture().await;
+    let answer = upload(&f, VERSION, "", &[]).await;
+    assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(
+        answer.body.contains("Pilih file installer (.exe)."),
+        "{}",
+        answer.body
+    );
+    assert!(!answer.body.contains(NOT_EXE));
+    assert!(files(f.dir.path()).is_empty());
+    assert!(rows(&f.db).is_empty());
+}
+
+#[tokio::test]
+async fn hapus_that_cannot_remove_the_file_changes_nothing() {
+    let f = fixture().await;
+    upload(&f, VERSION, "", &installer(2048)).await;
+    // Something that cannot be unlinked as a file stands at the installer's name.
+    let target = f.dir.path().join("release-1.exe");
+    std::fs::remove_file(&target).unwrap();
+    std::fs::create_dir(&target).unwrap();
+    std::fs::write(target.join("keep"), b"x").unwrap();
+
+    let answer = act(&f, 1, "hapus").await;
+    assert_eq!(answer.status, StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(states(&f.db), [(1, "draf".to_owned())], "the row stays");
+    assert_eq!(actions(&f.db), ["rilis_unggah"], "nothing logged");
+
+    // Once the name is a file again, 'Hapus' removes both.
+    std::fs::remove_dir_all(&target).unwrap();
+    std::fs::write(&target, installer(2048)).unwrap();
+    let answer = act(&f, 1, "hapus").await;
+    assert_eq!(answer.status, StatusCode::SEE_OTHER);
+    assert!(rows(&f.db).is_empty());
+    assert!(files(f.dir.path()).is_empty());
 }

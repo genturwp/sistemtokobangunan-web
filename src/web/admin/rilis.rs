@@ -404,6 +404,10 @@ async fn receive(field: &mut Field<'_>, dir: &Path) -> Result<Received, Refused>
         hasher.update(&chunk);
         file.write_all(&chunk).await.map_err(write_failed)?;
     }
+    // A browser sends an empty file part when no file was chosen.
+    if size == 0 {
+        return Err(invalid(UploadField::File, NO_FILE));
+    }
     if head != b"MZ" {
         return Err(invalid(UploadField::File, NOT_EXE));
     }
@@ -424,8 +428,9 @@ fn write_failed(error: std::io::Error) -> Refused {
 
 /// `POST /admin/rilis` (multipart: `csrf`, `version`, `notes`, `file`, in that order): stores a
 /// new *Draf*. The CSRF token must come before the file, and the version and notes are checked
-/// before a byte of it is written. A success answers 303 to *Rilis*; a refusal shows the form
-/// with the message and leaves no file and no row.
+/// before a byte of it is written, and again after the last field, so a value sent after the
+/// file is checked too. A success answers 303 to *Rilis*; a refusal shows the form with the
+/// message and leaves no file and no row.
 pub async fn upload(
     State(state): State<AppState>,
     AdminSession(session): AdminSession,
@@ -553,13 +558,10 @@ async fn receive_upload(
     if !csrf_ok {
         return Err(Refused::Forbidden);
     }
-    match received {
-        Some(received) => Ok(received),
-        None => {
-            check_fields(state, version, notes).await?;
-            Err(invalid(UploadField::File, NO_FILE))
-        }
-    }
+    // A `version` or `notes` field after the file replaced the value checked before it; a
+    // refusal here drops the part file.
+    check_fields(state, version, notes).await?;
+    received.ok_or_else(|| invalid(UploadField::File, NO_FILE))
 }
 
 /// The version's shape and uniqueness, and the notes' length.
@@ -764,7 +766,7 @@ pub async fn pilot(
                 &state,
                 session,
                 &other,
-                "Rilis ini tidak bisa dijadikan Pilot.",
+                "Rilis Publik tidak bisa dijadikan Pilot. Tarik dulu rilis ini ke Draf.",
             )
             .await
         }
@@ -831,11 +833,13 @@ pub async fn tarik(
 enum Deleted {
     Missing,
     NotDraf,
-    Done(Release),
+    Done,
 }
 
-/// `POST /admin/rilis/{id}/hapus` ('Hapus'): only a *Draf*; the row (with its tokens) and the
-/// log row in one transaction, then the file.
+/// `POST /admin/rilis/{id}/hapus` ('Hapus'): only a *Draf*; the row (with its tokens), the log
+/// row and the file in one transaction. The file is removed before the commit, while the
+/// database is locked, so an upload cannot take the id meanwhile; a file that cannot be removed
+/// (other than one already gone) rolls the deletion back (500).
 pub async fn hapus(
     State(state): State<AppState>,
     AdminSession(session): AdminSession,
@@ -847,6 +851,7 @@ pub async fn hapus(
     }
     let now = state.clock.now_utc();
     let user_id = session.user_id;
+    let dir = state.config.releases_dir.clone();
     let result = state
         .db
         .call(move |conn| {
@@ -866,22 +871,22 @@ pub async fn hapus(
                 Some(&json!({ "state": before.state.code(), "sha256": before.sha256 })),
                 None,
             )?;
+            // Dropping `tx` on an error rolls the deletion back.
+            let path = release::file_path(&dir, before.id);
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => {
+                    tracing::error!(%error, path = %path.display(), "cannot remove a deleted release's file");
+                    return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(error)));
+                }
+            }
             tx.commit()?;
-            Ok(Deleted::Done(before))
+            Ok(Deleted::Done)
         })
         .await;
     match result {
-        Ok(Deleted::Done(before)) => {
-            let path = release::file_path(&state.config.releases_dir, before.id);
-            match tokio::fs::remove_file(&path).await {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                // The row is gone; a file left behind is overwritten by the next upload that
-                // gets this id.
-                Err(error) => {
-                    tracing::error!(%error, path = %path.display(), "cannot remove a deleted release's file");
-                }
-            }
+        Ok(Deleted::Done) => {
             tracing::info!(user_id, release_id = id, "release deleted");
             Redirect::to(&format!("{PATH}?selesai=hapus")).into_response()
         }

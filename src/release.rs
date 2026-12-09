@@ -278,15 +278,19 @@ fn take_state(
 }
 
 /// Makes release `id` the *Pilot* with the pilot code whose SHA-256 is `code_sha256`. On the
-/// current *Pilot* itself it only replaces the code ('Alamat baru'): the old address stops.
-/// Runs inside the caller's transaction, which also writes the admin log.
+/// current *Pilot* itself it only replaces the code ('Alamat baru'): the old address stops. A
+/// *Publik* release is left as it is ([`Step::Already`]): it would leave the home page. Runs
+/// inside the caller's transaction, which also writes the admin log.
 pub fn make_pilot(
     tx: &Transaction<'_>,
     id: i64,
     code_sha256: &str,
     now: OffsetDateTime,
 ) -> rusqlite::Result<Step> {
-    take_state(tx, id, State::Pilot, Some(code_sha256), now)
+    match get(tx, id)? {
+        Some(release) if release.state == State::Publik => Ok(Step::Already(release)),
+        _ => take_state(tx, id, State::Pilot, Some(code_sha256), now),
+    }
 }
 
 /// Makes release `id` the *Publik* release; a *Pilot* loses its code in the same statement.
@@ -498,6 +502,13 @@ mod tests {
             Step::Already(_)
         ));
         assert_eq!(publik(&tx).unwrap().unwrap().id, b);
+        // A *Publik* release cannot be made *Pilot*: nothing changes.
+        assert!(matches!(
+            make_pilot(&tx, b, "code-c", NOW).unwrap(),
+            Step::Already(_)
+        ));
+        assert_eq!(get(&tx, b).unwrap().unwrap().state, State::Publik);
+        assert!(pilot_by_code(&tx, "code-c").unwrap().is_none());
         assert!(!delete_draf(&tx, b).unwrap());
         assert!(matches!(withdraw(&tx, b, NOW).unwrap(), Step::Done { .. }));
         assert!(matches!(withdraw(&tx, b, NOW).unwrap(), Step::Already(_)));
