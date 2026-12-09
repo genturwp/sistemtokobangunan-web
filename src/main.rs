@@ -14,9 +14,9 @@ use stb_web::config::{self, Config};
 use stb_web::db::Db;
 use stb_web::licence::How;
 use stb_web::licence::rules::Decision;
-use stb_web::signer::{SocketSigner, SystemClock};
+use stb_web::signer::{Clock, SocketSigner, SystemClock};
 use stb_web::web::licence_api::LicenceApi;
-use stb_web::web::{AppState, router};
+use stb_web::web::{AppState, Limits, router};
 use time::OffsetDateTime;
 use tracing_subscriber::EnvFilter;
 
@@ -424,14 +424,17 @@ async fn run(config: Config, db: Db) -> std::io::Result<()> {
     let bind = config.bind;
     // The licence key stays with `stb-signer`; the website only asks it over its socket
     // (ADR-0004, ADR-0105 §4). Never a `TestSigner` here (plan 27 ruling Z19).
+    let clock: Arc<dyn Clock> = Arc::new(SystemClock);
     let licence = LicenceApi::new(
         Arc::new(SocketSigner::new(&config.signer_socket)),
-        Arc::new(SystemClock),
+        Arc::clone(&clock),
     );
     let state = AppState {
         config: Arc::new(config),
         db,
         licence,
+        clock,
+        limits: Arc::new(Limits::default()),
     };
     let listener = tokio::net::TcpListener::bind(bind).await?;
     tracing::info!(%bind, "listening");

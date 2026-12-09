@@ -69,6 +69,23 @@ impl<K: Eq + Hash + Copy> WindowCounter<K> {
         true
     }
 
+    /// Whether `key` has used every place of the window at `now`, counting nothing: the sign-in
+    /// throttle asks before it verifies, and counts only a failure ([`WindowCounter::allow`]). A
+    /// key the table does not hold is not full, and asking adds no key.
+    pub fn is_full(&self, key: K, now: Instant) -> bool {
+        let mut seen = self.seen.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(times) = seen.get_mut(&key) else {
+            return false;
+        };
+        while times
+            .front()
+            .is_some_and(|first| now.saturating_duration_since(*first) >= self.window)
+        {
+            times.pop_front();
+        }
+        times.len() >= self.limit
+    }
+
     /// Takes back one event of `key` counted at `at` by [`WindowCounter::allow`]: a place reserved
     /// for something that then did not happen (ruling Z28). Nothing changes when no such event
     /// is still counted.
@@ -180,8 +197,8 @@ pub fn client_ip(headers: &HeaderMap, peer: Option<IpAddr>) -> Option<IpAddr> {
 }
 
 /// What a client is counted as: an IPv4 address (also when written IPv4-mapped), or the /64 of
-/// an IPv6 address.
-fn bucket(ip: IpAddr) -> IpAddr {
+/// an IPv6 address. Every per-address limit counts by it.
+pub fn bucket(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(_) => ip,
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
@@ -312,6 +329,25 @@ mod tests {
         // The first event is still counted: it leaves the window an hour later, not before.
         assert!(!counter.allow(1, start + WINDOW - Duration::from_secs(1)));
         assert!(counter.allow(1, start + WINDOW));
+    }
+
+    #[test]
+    fn is_full_counts_without_adding() {
+        let counter: WindowCounter<i64> = WindowCounter::new(2, WINDOW, 10);
+        let start = Instant::now();
+        assert!(!counter.is_full(1, start));
+        assert!(counter.is_empty(), "asking adds no key");
+        assert!(counter.allow(1, start));
+        assert!(!counter.is_full(1, start));
+        assert!(!counter.is_full(1, start), "asking twice counts nothing");
+        assert!(counter.allow(1, start + Duration::from_secs(60)));
+        assert!(counter.is_full(1, start + Duration::from_secs(60)));
+        assert!(!counter.is_full(2, start + Duration::from_secs(60)));
+        // The first event leaves the window ten minutes after it.
+        assert!(counter.is_full(1, start + WINDOW - Duration::from_millis(1)));
+        assert!(!counter.is_full(1, start + WINDOW));
+        assert!(counter.allow(1, start + WINDOW));
+        assert!(counter.is_full(1, start + WINDOW));
     }
 
     #[test]

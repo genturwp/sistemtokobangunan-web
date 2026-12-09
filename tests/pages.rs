@@ -8,7 +8,7 @@ use stb_web::config::Config;
 use stb_web::db::Db;
 use stb_web::signer::{SystemClock, TestSigner};
 use stb_web::web::licence_api::LicenceApi;
-use stb_web::web::{AppState, router};
+use stb_web::web::{AppState, Limits, router};
 use tower::ServiceExt;
 
 fn test_state() -> AppState {
@@ -27,6 +27,8 @@ fn test_state() -> AppState {
             Arc::new(TestSigner { seed: [7; 32] }),
             Arc::new(SystemClock),
         ),
+        clock: Arc::new(SystemClock),
+        limits: Arc::new(Limits::default()),
     }
 }
 

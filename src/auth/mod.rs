@@ -1,5 +1,6 @@
 //! The back office's sign-in pieces (RFC-0008 §2; ADR-0123, ADR-0124): Base32 and TOTP for the
-//! second factor, Argon2id passwords, the admin accounts and the append-only admin log.
+//! second factor, Argon2id passwords, the admin accounts, their sessions and the append-only
+//! admin log.
 //!
 //! Nothing here logs: passwords, TOTP secrets and codes never reach a log line or an error.
 
@@ -7,6 +8,7 @@ pub mod account;
 pub mod base32;
 pub mod log;
 pub mod password;
+pub mod session;
 pub mod totp;
 
 use time::format_description::well_known::Rfc3339;

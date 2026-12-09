@@ -1,11 +1,14 @@
 //! HTTP routes.
 
+pub mod admin;
 pub mod licence_api;
 pub mod pages;
 pub mod rate_limit;
 pub mod waitlist;
 
+use std::net::IpAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Router;
 use axum::routing::{get, post};
@@ -13,7 +16,9 @@ use tower_http::services::ServeDir;
 
 use crate::config::Config;
 use crate::db::Db;
+use crate::signer::Clock;
 use licence_api::LicenceApi;
+use rate_limit::{MAX_CLIENTS, WindowCounter};
 
 /// Shared state handed to every handler.
 #[derive(Clone)]
@@ -22,12 +27,53 @@ pub struct AppState {
     pub db: Db,
     /// The licence API's signer, clock and rate limit (ADR-0105).
     pub licence: LicenceApi,
+    /// The time every handler reads (never the system clock directly).
+    pub clock: Arc<dyn Clock>,
+    /// The per-address and per-username limits of the sign-in and the public forms.
+    pub limits: Arc<Limits>,
+}
+
+/// Failed sign-ins allowed per client address and per username in [`SIGNIN_WINDOW`]
+/// (ADR-0124 §4).
+pub const SIGNIN_FAILURES: usize = 5;
+
+/// The rolling window of [`SIGNIN_FAILURES`]: fifteen minutes.
+pub const SIGNIN_WINDOW: Duration = Duration::from_secs(15 * 60);
+
+/// *Coba Gratis* posts allowed per client address in [`TRIAL_WINDOW`] (ruling W7).
+pub const TRIAL_POSTS: usize = 10;
+
+/// The rolling window of [`TRIAL_POSTS`]: ten minutes.
+pub const TRIAL_WINDOW: Duration = Duration::from_secs(10 * 60);
+
+/// The in-process counters of the forms' limits. Addresses are counted by
+/// [`rate_limit::bucket`]; a username by the SHA-256 of its lower-cased text.
+#[derive(Debug)]
+pub struct Limits {
+    /// Failed sign-ins per client address.
+    pub signin_by_ip: WindowCounter<IpAddr>,
+    /// Failed sign-ins per username.
+    pub signin_by_user: WindowCounter<[u8; 32]>,
+    /// *Coba Gratis* posts per client address (Task 4).
+    pub trial_by_ip: WindowCounter<IpAddr>,
+}
+
+impl Default for Limits {
+    /// The limits of ADR-0124 §4 and ruling W7.
+    fn default() -> Limits {
+        Limits {
+            signin_by_ip: WindowCounter::new(SIGNIN_FAILURES, SIGNIN_WINDOW, MAX_CLIENTS),
+            signin_by_user: WindowCounter::new(SIGNIN_FAILURES, SIGNIN_WINDOW, MAX_CLIENTS),
+            trial_by_ip: WindowCounter::new(TRIAL_POSTS, TRIAL_WINDOW, MAX_CLIENTS),
+        }
+    }
 }
 
 /// Builds the application router.
 pub fn router(state: AppState) -> Router {
     Router::new()
         .merge(licence_api::routes(&state))
+        .merge(admin::routes())
         .route("/", get(pages::home))
         .route("/privasi", get(pages::privacy))
         .route("/waitlist", post(waitlist::submit))
