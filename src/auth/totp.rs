@@ -35,11 +35,12 @@ pub fn code_at(secret: &[u8], step: i64) -> u32 {
 
 /// The step `code` belongs to, among the step of `unix_secs` and one either side, or `None`.
 ///
-/// `code` must be exactly 6 ASCII digits once surrounding white space is trimmed. A step at or
-/// below `last_step` (the last one used to sign in) never matches, so a seen code cannot be
-/// used again, nor an older one.
+/// `code` must be exactly 6 ASCII digits once surrounding white space is trimmed and ASCII
+/// spaces are removed (authenticator apps show `123 456`). A step at or below `last_step` (the
+/// last one used to sign in) never matches, so a seen code cannot be used again, nor an older
+/// one.
 pub fn verify(secret: &[u8], code: &str, unix_secs: i64, last_step: Option<i64>) -> Option<i64> {
-    let code = code.trim();
+    let code: String = code.trim().chars().filter(|c| *c != ' ').collect();
     if code.len() != 6 || !code.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
@@ -125,6 +126,27 @@ mod tests {
         assert_eq!(
             verify(SEED, &format!(" {current}\n"), now, None),
             Some(37_037_037)
+        );
+        // As an authenticator app shows it: `123 456`.
+        assert_eq!(
+            verify(
+                SEED,
+                &format!("{} {}", &current[..3], &current[3..]),
+                now,
+                None
+            ),
+            Some(37_037_037)
+        );
+        // Spaces are dropped, nothing else: still six digits are needed.
+        assert_eq!(verify(SEED, "12 345 ", now, None), None);
+        assert_eq!(
+            verify(
+                SEED,
+                &format!("{}\t{}", &current[..3], &current[3..]),
+                now,
+                None
+            ),
+            None
         );
     }
 

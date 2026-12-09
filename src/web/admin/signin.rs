@@ -1,10 +1,11 @@
 //! Sign-in and sign-out (RFC-0008 §2, ADR-0124): a password (Argon2id) and a TOTP code, at
 //! most [`SIGNIN_FAILURES`](crate::web::SIGNIN_FAILURES) failures per client address and per
-//! username in fifteen minutes, one message for every failure, and every sign-in, failure and
-//! sign-out in the admin log.
+//! username in fifteen minutes, at most [`SIGNIN_VERIFIES`](crate::web::SIGNIN_VERIFIES)
+//! password checks at once, one message for every failure, and every sign-in, failure and
+//! sign-out in the admin log. A throttled post is not logged.
 //!
-//! Nothing here logs a password, a code, or a token; a failure logs the username tried (cut to
-//! [`LOGGED_USERNAME_CHARS`]) and the client address (ruling W9).
+//! Nothing here logs a password, a code, or a token; a failure logs the username tried, only
+//! when it is a valid username (else [`INVALID_USERNAME`]), and the client address (ruling W9).
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
@@ -29,8 +30,9 @@ pub const FAILED: &str = "Nama pengguna, kata sandi, atau kode salah.";
 /// Shown while a client address or a username is over the limit (ADR-0124 §4).
 pub const THROTTLED: &str = "Terlalu banyak percobaan. Coba lagi nanti.";
 
-/// The most characters of a tried username written to the admin log (ruling W9).
-pub const LOGGED_USERNAME_CHARS: usize = 64;
+/// Logged for a failed sign-in whose username cannot exist (`account::valid_username`), so a
+/// password typed into the wrong box never reaches the admin log.
+pub const INVALID_USERNAME: &str = "(invalid)";
 
 /// The sign-in page: what was typed as the username (never the password or code) and the
 /// message, if any.
@@ -78,8 +80,11 @@ pub async fn form(State(state): State<AppState>, headers: HeaderMap) -> Response
 /// `POST /admin/masuk`: signs in with the username, the password and the code.
 ///
 /// One place on each limit is reserved first; over either limit the answer is [`THROTTLED`]
-/// (429), the other place is given back, and nothing is checked. Otherwise the
-/// password is verified on a blocking thread (a dummy verify for an unknown name, ruling W10),
+/// (429), the other place is given back, and nothing is checked. Then one of the
+/// [`SIGNIN_VERIFIES`](crate::web::SIGNIN_VERIFIES) check places is taken; when none is free
+/// the answer is [`THROTTLED`] (429) too, both reserved places are given back, and nothing is
+/// checked or logged. Otherwise the password is verified on a blocking thread, holding the
+/// check place until the verify ends (a dummy verify for an unknown name, ruling W10),
 /// then the code; the code's step is recorded only if it is later than the last one, so a
 /// code is never accepted twice, even by two sign-ins at once. A success makes the session and
 /// logs `masuk` in one transaction, gives both places back and answers 303 to *Prospek* with the
@@ -122,6 +127,14 @@ pub async fn submit(
         tracing::warn!(result = "throttled", "admin sign-in refused");
         return page(typed, THROTTLED, StatusCode::TOO_MANY_REQUESTS);
     }
+    // Each Argon2id verify takes about 19 MiB: without a free place, refuse rather than queue,
+    // so a burst of posts from many addresses cannot exhaust the server's memory.
+    let Ok(verify_place) = limits.signin_verifies.clone().try_acquire_owned() else {
+        limits.signin_by_ip.release(ip_key, instant);
+        limits.signin_by_user.release(user_key, instant);
+        tracing::warn!(result = "busy", "admin sign-in refused");
+        return page(typed, THROTTLED, StatusCode::TOO_MANY_REQUESTS);
+    };
 
     let now = state.clock.now_utc();
     let lookup = username.clone();
@@ -137,23 +150,27 @@ pub async fn submit(
         }
     };
     let SignInPost { password, code, .. } = post;
-    let checked = tokio::task::spawn_blocking(move || match user {
-        Some(user) => {
-            let password_ok = password::verify(&user.password_phc, &password);
-            let step = totp::verify(
-                &user.totp_secret,
-                &code,
-                now.unix_timestamp(),
-                user.last_totp_step,
-            );
-            match step {
-                Some(step) if password_ok && !user.disabled => Some((user.id, step)),
-                _ => None,
+    let checked = tokio::task::spawn_blocking(move || {
+        // Held until the verify ends, even when the request is dropped meanwhile.
+        let _verify_place = verify_place;
+        match user {
+            Some(user) => {
+                let password_ok = password::verify(&user.password_phc, &password);
+                let step = totp::verify(
+                    &user.totp_secret,
+                    &code,
+                    now.unix_timestamp(),
+                    user.last_totp_step,
+                );
+                match step {
+                    Some(step) if password_ok && !user.disabled => Some((user.id, step)),
+                    _ => None,
+                }
             }
-        }
-        None => {
-            password::verify_dummy(&password);
-            None
+            None => {
+                password::verify_dummy(&password);
+                None
+            }
         }
     })
     .await;
@@ -166,7 +183,11 @@ pub async fn submit(
     };
 
     let ip = client.to_string();
-    let logged_name: String = typed.chars().take(LOGGED_USERNAME_CHARS).collect();
+    let logged_name = if account::valid_username(&username) {
+        username.clone()
+    } else {
+        INVALID_USERNAME.to_owned()
+    };
     let outcome = state
         .db
         .call(move |conn| {

@@ -11,7 +11,7 @@ use sha2::{Digest, Sha256};
 use stb_web::admin_cli::{Prompt, admin_reset_password};
 use stb_web::db::Db;
 use stb_web::signer::Clock;
-use stb_web::web::router;
+use stb_web::web::{Limits, router};
 use time::Duration;
 
 const FAILED: &str = "Nama pengguna, kata sandi, atau kode salah.";
@@ -160,11 +160,11 @@ async fn wrong_password_or_code_gives_one_message() {
         );
     }
 
-    // A long username is logged cut to 64 characters.
+    // A username that cannot exist is logged as `(invalid)`, never as typed.
     let long = "x".repeat(100);
     try_sign_in(&app, &long, PASSWORD, &code_at(T0), "198.51.100.1").await;
     let last = admin_log(&db).pop().unwrap();
-    assert_eq!(last.2, "x".repeat(64));
+    assert_eq!(last.2, "(invalid)");
 }
 
 #[tokio::test]
@@ -416,7 +416,17 @@ async fn a_reset_ends_a_signed_in_session() {
 async fn concurrent_wrong_posts_are_limited_to_five() {
     let db = db_with_owner();
     let clock = TestClock::new();
-    let app = make_app(&db, &clock);
+    // Enough check places for all eight, so only the address and username limits refuse.
+    let mut state = test_state(
+        db.clone(),
+        std::path::Path::new("/nonexistent/stb-web-releases"),
+        clock.clone(),
+    );
+    state.limits = Arc::new(Limits {
+        signin_verifies: Arc::new(tokio::sync::Semaphore::new(8)),
+        ..Limits::default()
+    });
+    let app = router(state);
 
     let mut posts = tokio::task::JoinSet::new();
     for _ in 0..8 {
@@ -487,4 +497,101 @@ async fn a_success_frees_its_reserved_places() {
     assert_eq!(fifth.status, StatusCode::UNPROCESSABLE_ENTITY);
     let sixth = try_sign_in(&app, USERNAME, "salah salah salah", &code_at(T0), CLIENT).await;
     assert_eq!(sixth.status, StatusCode::TOO_MANY_REQUESTS);
+}
+
+#[tokio::test]
+async fn no_free_verify_is_429_and_counts_nothing() {
+    // At most two Argon2id verifies run at once (RFC-0008 Risks: 1 GB of RAM). With both
+    // places taken, a post is refused before anything is verified, counted or logged.
+    let db = db_with_owner();
+    let clock = TestClock::new();
+    let state = test_state(
+        db.clone(),
+        std::path::Path::new("/nonexistent/stb-web-releases"),
+        clock.clone(),
+    );
+    let verifies = state.limits.signin_verifies.clone();
+    let app = router(state);
+    let held = verifies.clone().try_acquire_many_owned(2).unwrap();
+
+    for _ in 0..6 {
+        let answer = try_sign_in(&app, USERNAME, PASSWORD, &code_at(T0), CLIENT).await;
+        assert_eq!(
+            answer.status,
+            StatusCode::TOO_MANY_REQUESTS,
+            "{}",
+            answer.body
+        );
+        assert!(answer.body.contains(THROTTLED), "{}", answer.body);
+        assert!(answer.header("set-cookie").is_none());
+    }
+    assert!(admin_log(&db).is_empty(), "a refused post is not logged");
+    assert!(sessions(&db).is_empty());
+
+    // The refused posts kept no place on the address or the username: five failures are still
+    // answered, the sixth is throttled.
+    drop(held);
+    assert_eq!(verifies.available_permits(), 2);
+    for i in 0..5 {
+        let answer = try_sign_in(&app, USERNAME, "salah salah salah", &code_at(T0), CLIENT).await;
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "try {i}");
+    }
+    let sixth = try_sign_in(&app, USERNAME, "salah salah salah", &code_at(T0), CLIENT).await;
+    assert_eq!(sixth.status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        verifies.available_permits(),
+        2,
+        "every verify gave its place back"
+    );
+}
+
+#[tokio::test]
+async fn a_code_typed_with_a_space_signs_in() {
+    // Authenticator apps show `123 456`; typed as shown it is the same code.
+    let db = db_with_owner();
+    let clock = TestClock::new();
+    let app = make_app(&db, &clock);
+    let code = code_at(T0);
+    let spaced = format!(" {} {} ", &code[..3], &code[3..]);
+    let answer = try_sign_in(&app, USERNAME, PASSWORD, &spaced, CLIENT).await;
+    assert_eq!(answer.status, StatusCode::SEE_OTHER, "{}", answer.body);
+}
+
+#[tokio::test]
+async fn a_failed_sign_in_logs_only_a_valid_username() {
+    // A password typed into the username box must not stay in the admin log (or its backups).
+    let db = db_with_owner();
+    let clock = TestClock::new();
+    let app = make_app(&db, &clock);
+    for (i, typed) in [
+        PASSWORD,
+        "ab",
+        "pemilik toko",
+        &"x".repeat(100),
+        "Owner",
+        "tamu.2",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let client = format!("198.51.100.{}", i + 1);
+        let answer = try_sign_in(&app, typed, "salah salah salah", &code_at(T0), &client).await;
+        assert_eq!(answer.status, StatusCode::UNPROCESSABLE_ENTITY, "{typed}");
+    }
+    let logged: Vec<String> = admin_log(&db)
+        .into_iter()
+        .filter(|(_, action, _, _)| action == "gagal_masuk")
+        .map(|(_, _, subject, _)| subject)
+        .collect();
+    assert_eq!(
+        logged,
+        [
+            "(invalid)",
+            "(invalid)",
+            "(invalid)",
+            "(invalid)",
+            "owner",
+            "tamu.2"
+        ]
+    );
 }

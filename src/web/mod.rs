@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::routing::{get, post};
+use tokio::sync::Semaphore;
 use tower_http::services::ServeDir;
 
 use crate::config::Config;
@@ -48,6 +49,10 @@ pub const TRIAL_POSTS: usize = 10;
 /// The rolling window of [`TRIAL_POSTS`]: ten minutes.
 pub const TRIAL_WINDOW: Duration = Duration::from_secs(10 * 60);
 
+/// Sign-in password checks run at once: each Argon2id verify takes about 19 MiB, and the VPS
+/// has 1 GB of RAM shared with the licence API (RFC-0008 *Risks*).
+pub const SIGNIN_VERIFIES: usize = 2;
+
 /// The in-process counters of the forms' limits. Addresses are counted by
 /// [`rate_limit::bucket`]; a username by the SHA-256 of its lower-cased text.
 #[derive(Debug)]
@@ -58,15 +63,19 @@ pub struct Limits {
     pub signin_by_user: WindowCounter<[u8; 32]>,
     /// *Coba Gratis* posts per client address.
     pub trial_by_ip: WindowCounter<IpAddr>,
+    /// The places for a sign-in's password check ([`SIGNIN_VERIFIES`]); a post that finds none
+    /// is refused without a check.
+    pub signin_verifies: Arc<Semaphore>,
 }
 
 impl Default for Limits {
-    /// The limits of ADR-0124 §4 and ruling W7.
+    /// The limits of ADR-0124 §4, ruling W7 and [`SIGNIN_VERIFIES`].
     fn default() -> Limits {
         Limits {
             signin_by_ip: WindowCounter::new(SIGNIN_FAILURES, SIGNIN_WINDOW, MAX_CLIENTS),
             signin_by_user: WindowCounter::new(SIGNIN_FAILURES, SIGNIN_WINDOW, MAX_CLIENTS),
             trial_by_ip: WindowCounter::new(TRIAL_POSTS, TRIAL_WINDOW, MAX_CLIENTS),
+            signin_verifies: Arc::new(Semaphore::new(SIGNIN_VERIFIES)),
         }
     }
 }
