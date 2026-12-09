@@ -292,11 +292,49 @@ mod tests {
                 "{stage}: {text}"
             );
         }
-        let hari_7 = &templates[4].1;
+        let texts: Vec<(&str, &str)> = templates
+            .iter()
+            .map(|(stage, text, _)| (stage.as_str(), text.as_str()))
+            .collect();
         assert_eq!(
-            hari_7,
-            "Halo {nama}, masa coba SistemTokoBangunan di {toko} tinggal {sisa_hari} hari. Ada \
-             yang ingin ditanyakan atau mau kami bantu atur?"
+            texts,
+            [
+                (
+                    "hari_1",
+                    "Halo {nama}, terima kasih sudah mencoba SistemTokoBangunan untuk {toko}. \
+                     Kalau ada kendala saat memasang aplikasinya, balas pesan ini saja ya."
+                ),
+                (
+                    "hari_12",
+                    "Halo {nama}, masa coba SistemTokoBangunan di {toko} tinggal {sisa_hari} \
+                     hari. Kalau ingin lanjut memakai, kami bantu pilih paket yang cocok."
+                ),
+                (
+                    "hari_14",
+                    "Halo {nama}, hari ini hari terakhir masa coba SistemTokoBangunan di {toko}. \
+                     Mau kami bantu pilih paket yang cocok?"
+                ),
+                (
+                    "hari_3",
+                    "Halo {nama}, bagaimana SistemTokoBangunan di {toko} sejauh ini? Sudah \
+                     sempat mencatat kasbon pelanggan? Kalau perlu dibantu, kami siap."
+                ),
+                (
+                    "hari_7",
+                    "Halo {nama}, masa coba SistemTokoBangunan di {toko} tinggal {sisa_hari} \
+                     hari. Ada yang ingin ditanyakan atau mau kami bantu atur?"
+                ),
+                (
+                    "setelah",
+                    "Halo {nama}, masa coba SistemTokoBangunan di {toko} sudah selesai. Kalau \
+                     ingin melanjutkan, balas pesan ini dan kami bantu."
+                ),
+                (
+                    "waitlist",
+                    "Halo {nama}, terima kasih sudah mendaftar untuk dikabari tentang \
+                     SistemTokoBangunan. Aplikasinya sekarang sudah bisa dicoba gratis 14 hari."
+                ),
+            ]
         );
     }
 

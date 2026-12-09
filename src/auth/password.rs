@@ -58,6 +58,8 @@ mod tests {
         let real = hash("x").unwrap();
         let params = |phc: &str| phc.rsplitn(3, '$').nth(2).map(str::to_owned);
         assert_eq!(params(DUMMY_PHC), params(&real));
+        // It parses as a PHC hash, so the verify runs Argon2id instead of failing early.
+        assert!(argon2::PasswordHash::new(DUMMY_PHC).is_ok());
         assert!(!verify(DUMMY_PHC, ""));
         verify_dummy("anything");
     }

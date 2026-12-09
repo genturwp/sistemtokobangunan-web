@@ -115,8 +115,8 @@ pub enum AdminError {
     #[error("the two passwords differ")]
     PasswordMismatch,
     #[error(
-        "the code is wrong or too late; nothing is saved. Run the command again (with a new \
-         secret)"
+        "the code is wrong or too late; nothing is saved. Delete the authenticator entry you \
+         just added, then run the command again (it makes a new secret)"
     )]
     WrongCode,
     #[error("cannot read or write the terminal: {0}")]
