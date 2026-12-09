@@ -7,9 +7,13 @@
 sistemtokobangunan.com {
 	encode zstd gzip
 
-	# No Strict-Transport-Security yet: add it once HTTPS is confirmed working on the final
-	# domain (see deploy/README.md, step 6).
+	# HTTPS is confirmed working on the final domain (live since 2026-11-11), so HSTS is sent:
+	# one year, without includeSubDomains or preload (www only redirects, and preload is hard to
+	# undo). X-Frame-Options DENY because /admin holds the back-office sign-in form and no page is
+	# meant to be framed (OQ-310; see deploy/README.md, step 6).
 	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Frame-Options "DENY"
 		X-Content-Type-Options "nosniff"
 		Referrer-Policy "strict-origin-when-cross-origin"
 	}

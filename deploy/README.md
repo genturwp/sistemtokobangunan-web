@@ -308,13 +308,21 @@ caddy validate --config /etc/caddy/Caddyfile --adapter caddyfile
 sudo systemctl reload caddy
 curl -s https://sistemtokobangunan.com/healthz                  # expect: ok
 curl -sI https://www.sistemtokobangunan.com/ | head -n 3        # expect: 301 to the bare domain
+curl -sI https://sistemtokobangunan.com/ | grep -iE 'strict-transport|x-frame'
+# expect:
+#   strict-transport-security: max-age=31536000
+#   x-frame-options: DENY
 ```
 
-The site block compresses responses (`encode zstd gzip`) and sends `X-Content-Type-Options:
-nosniff` and `Referrer-Policy: strict-origin-when-cross-origin`. It does **not** send HSTS
-(`Strict-Transport-Security`) yet, because the domain is not confirmed: once HTTPS is confirmed
-working on the final domain, HSTS can be added to the `header` block (for example
-`Strict-Transport-Security "max-age=31536000"`).
+The site block compresses responses (`encode zstd gzip`) and sends four headers:
+
+- `Strict-Transport-Security: max-age=31536000` (HSTS, one year). HTTPS is confirmed working on
+  the final domain (live since 2026-11-11). There is no `includeSubDomains` (www only redirects)
+  and no `preload` (hard to undo).
+- `X-Frame-Options: DENY`: `/admin` holds the back-office sign-in form, and no page is meant to
+  be framed by another site.
+- `X-Content-Type-Options: nosniff`.
+- `Referrer-Policy: strict-origin-when-cross-origin`.
 
 **Do not turn on Caddy's access log for this site** (the Caddyfile has no `log` directive, and
 should keep none). Secrets travel in addresses: one-time download tokens (`/unduh/<token>` and
