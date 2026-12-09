@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{#- After the Coba Gratis form: the download button, the install steps, the system needs and
+    WhatsApp help (RFC-0008 §4). The button is the only way to spend the one-time token: no
+    automatic start, so a reload does not use it up (ruling W4). -#}
+
+{% block head %}
+<title>Unduh SistemTokoBangunan | SistemTokoBangunan</title>
+<meta name="robots" content="noindex">
+{% endblock %}
+
+{% block content %}
+<article class="prose thanks">
+  <h1>Terima kasih. Aplikasinya siap diunduh.</h1>
+  <p class="download">
+    <a class="button-link download-button" href="/unduh/{{ token }}">Unduh SistemTokoBangunan</a>
+  </p>
+  <p class="download-note">Tombol ini hanya bisa dipakai sekali dan berlaku {{ token_hours }} jam. Mengisi dari HP? Kirim alamat halaman ini ke komputer toko (misalnya lewat WhatsApp Web), lalu tekan tombolnya di sana.</p>
+  <p class="needs-box"><b>Kebutuhan komputer:</b> Windows 10 (21H2+) atau Windows 11, 64-bit, RAM 4 GB</p>
+
+  <h2>Cara memasang</h2>
+  <ol class="steps">
+    <li>Buka file yang diunduh.</li>
+    <li>Jika muncul "Windows protected your PC", klik More info lalu Run anyway.</li>
+    <li>Ikuti langkah pemasangan, lalu buka SistemTokoBangunan dari menu Start.</li>
+  </ol>
+
+  <p class="contact"><a href="https://wa.me/{{ whatsapp_number }}">Butuh bantuan memasang? Hubungi kami lewat WhatsApp</a></p>
+</article>
+{% endblock %}

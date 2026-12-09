@@ -321,7 +321,7 @@ pub fn delete_draf(tx: &Transaction<'_>, id: i64) -> rusqlite::Result<bool> {
 }
 
 /// Whether `token` has the shape of a download token: 64 lowercase hex characters.
-fn is_token(token: &str) -> bool {
+pub fn is_token(token: &str) -> bool {
     token.len() == 2 * TOKEN_BYTES
         && token
             .bytes()

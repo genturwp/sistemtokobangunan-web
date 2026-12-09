@@ -1,6 +1,7 @@
 //! HTTP routes.
 
 pub mod admin;
+pub mod coba_gratis;
 pub mod download;
 pub mod licence_api;
 pub mod pages;
@@ -55,7 +56,7 @@ pub struct Limits {
     pub signin_by_ip: WindowCounter<IpAddr>,
     /// Failed sign-ins per username.
     pub signin_by_user: WindowCounter<[u8; 32]>,
-    /// *Coba Gratis* posts per client address (Task 4).
+    /// *Coba Gratis* posts per client address.
     pub trial_by_ip: WindowCounter<IpAddr>,
 }
 
@@ -79,6 +80,15 @@ pub fn router(state: AppState) -> Router {
         .route("/privasi", get(pages::privacy))
         .route("/waitlist", post(waitlist::submit))
         .route(waitlist::THANKS_PATH, get(waitlist::thanks))
+        .route(
+            coba_gratis::PATH,
+            get(coba_gratis::page).post(coba_gratis::submit),
+        )
+        .route(
+            "/coba-gratis/pilot/{code}",
+            get(coba_gratis::pilot_page).post(coba_gratis::pilot_submit),
+        )
+        .route(coba_gratis::THANKS_PATH, get(coba_gratis::thanks))
         .route("/unduh/{token}", get(download::download))
         .route("/healthz", get(healthz))
         .nest_service("/static", ServeDir::new("static"))

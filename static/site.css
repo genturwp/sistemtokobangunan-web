@@ -413,6 +413,54 @@ button {
   outline-offset: 2px;
 }
 
+.button-link:hover {
+  text-decoration: underline;
+}
+
+/* Coba Gratis (/coba-gratis, the pilot address, the thank-you page, the home page's button) */
+
+.cta-lead {
+  margin: 0 0 1rem;
+}
+
+/* The system needs under the home page's button: quiet, it only sets expectations. */
+.needs {
+  margin: 0.75rem 0 0;
+  color: var(--muted);
+  font-size: 0.9375rem;
+}
+
+/* The system needs before the form and next to the download: read before acting. */
+.needs-box {
+  margin: 0 0 1.25rem;
+  padding: 0.75rem 1rem;
+  border-radius: 0.5rem;
+  background: var(--panel);
+  font-size: 0.9375rem;
+}
+
+/* The download button: the one loud thing on the thank-you page, a large touch target. */
+.download {
+  margin: 0 0 0.75rem;
+}
+
+.download-button {
+  min-height: 3rem;
+  padding: 0.875rem 1rem;
+  font-size: 1.125rem;
+}
+
+.download-note {
+  margin: 0 0 1.25rem;
+  color: var(--muted);
+  font-size: 0.9375rem;
+}
+
+.thanks .contact {
+  margin-top: 1.5rem;
+  text-align: left;
+}
+
 /* Rilis (/admin/rilis) */
 
 .page-lead {
@@ -726,6 +774,10 @@ button {
   .button-link {
     display: inline-block;
     padding: 0.75rem 2rem;
+  }
+
+  .download-button {
+    padding: 0.875rem 2.5rem;
   }
 }
 

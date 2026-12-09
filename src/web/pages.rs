@@ -1,5 +1,6 @@
-//! Public pages: the pre-launch home page (Beranda, layout B2-A) and the privacy page
-//! (RFC-0001, *Website functions* 1).
+//! Public pages: the home page (Beranda, layout B2-A) and the privacy page (RFC-0001, *Website
+//! functions* 1). The home page shows the waitlist form until a release is *Publik*, then the
+//! 'Coba Gratis 14 Hari' button in its place (RFC-0008 §4, ADR-0126 §1).
 
 use askama::Template;
 use axum::extract::rejection::QueryRejection;
@@ -10,6 +11,7 @@ use serde::Deserialize;
 
 use super::AppState;
 use crate::lead::{self, FieldError, WaitlistInput};
+use crate::release;
 
 /// The waitlist form as shown on the home page: what the visitor typed and what was wrong with
 /// it. Empty on first view; Task 4 re-renders it with the posted values and errors.
@@ -40,7 +42,7 @@ impl WaitlistForm {
     }
 }
 
-/// The home page with the waitlist form.
+/// The home page: the waitlist form, or the *Coba Gratis* button while a release is *Publik*.
 #[derive(Template)]
 #[template(path = "home.html")]
 pub struct HomeTemplate {
@@ -50,6 +52,9 @@ pub struct HomeTemplate {
     pub whatsapp_number: String,
     /// The site's contact email for the `mailto:` link.
     pub contact_email: String,
+    /// A release is *Publik*: the button to `/coba-gratis` replaces the waitlist form.
+    pub trial_open: bool,
+    /// The waitlist form; with `trial_open`, only its `source` is used (carried to the button).
     pub form: WaitlistForm,
 }
 
@@ -74,20 +79,38 @@ pub struct HomeQuery {
     pub utm_source: Option<String>,
 }
 
-/// `GET /`: the pre-launch home page. A clean `utm_source` is carried into the form's hidden
-/// `source` field; a malformed query is ignored rather than refused.
+/// The visit's cleaned `utm_source`, if any; a malformed query is ignored rather than refused.
+pub fn visit_source(query: Result<Query<HomeQuery>, QueryRejection>) -> Option<String> {
+    query
+        .ok()
+        .and_then(|Query(query)| query.utm_source)
+        .and_then(|raw| lead::clean_source(&raw))
+}
+
+/// Whether a release is *Publik*. A database failure is logged and read as "no": the home page
+/// then keeps the waitlist rather than failing.
+pub async fn publik_open(state: &AppState) -> bool {
+    match state.db.call(|conn| release::publik(conn)).await {
+        Ok(publik) => publik.is_some(),
+        Err(error) => {
+            tracing::error!(%error, "cannot read the public release");
+            false
+        }
+    }
+}
+
+/// `GET /`: the home page. A clean `utm_source` is carried into the form's hidden `source`
+/// field, or into the *Coba Gratis* button's address while a release is *Publik*.
 pub async fn home(
     State(state): State<AppState>,
     query: Result<Query<HomeQuery>, QueryRejection>,
 ) -> Response {
-    let source = query
-        .ok()
-        .and_then(|Query(query)| query.utm_source)
-        .and_then(|raw| lead::clean_source(&raw));
+    let source = visit_source(query);
     render(&HomeTemplate {
         base_url: state.config.base_url.clone(),
         whatsapp_number: state.config.whatsapp_number.clone(),
         contact_email: state.config.contact_email.clone(),
+        trial_open: publik_open(&state).await,
         form: WaitlistForm::empty(source),
     })
 }
@@ -167,6 +190,7 @@ mod tests {
             base_url: "https://example.test".into(),
             whatsapp_number: "6281234567890".into(),
             contact_email: "kontak@example.test".into(),
+            trial_open: false,
             form,
         }
         .render()
