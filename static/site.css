@@ -260,10 +260,39 @@ button {
   font-weight: 600;
 }
 
-/* Privacy page */
+/* Privacy and terms pages */
 
 .prose ul {
   padding-left: 1.25rem;
+}
+
+/* Footer: the policy links on every public page (ADR-0127 §4). Quiet: muted and underlined, so
+   they read as links without colour; each link at least 44 px tall to tap, 1.5rem apart. */
+
+.site-footer {
+  max-width: 40rem;
+  margin: 0 auto;
+  padding: 0.5rem 1rem 1.5rem;
+  border-top: 1px solid var(--line);
+}
+
+.site-footer nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 1.5rem;
+}
+
+.site-footer a {
+  display: inline-block;
+  padding: 0.625rem 0;
+  min-height: 2.75rem;
+  color: var(--muted);
+  font-size: 0.9375rem;
+}
+
+.site-footer a:hover,
+.site-footer a:focus-visible {
+  color: var(--text);
 }
 
 /* Back office (/admin). Same tokens as the site; wider pages for tables; a menu that wraps on a

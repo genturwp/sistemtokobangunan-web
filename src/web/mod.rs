@@ -78,6 +78,7 @@ pub fn router(state: AppState) -> Router {
         .merge(admin::routes())
         .route("/", get(pages::home))
         .route("/privasi", get(pages::privacy))
+        .route("/syarat", get(pages::terms))
         .route("/waitlist", post(waitlist::submit))
         .route(waitlist::THANKS_PATH, get(waitlist::thanks))
         .route(

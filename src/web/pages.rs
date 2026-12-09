@@ -1,6 +1,7 @@
-//! Public pages: the home page (Beranda, layout B2-A) and the privacy page (RFC-0001, *Website
-//! functions* 1). The home page shows the waitlist form until a release is *Publik*, then the
-//! 'Coba Gratis 14 Hari' button in its place (RFC-0008 §4, ADR-0126 §1).
+//! Public pages: the home page (Beranda, layout B2-A), the privacy page (RFC-0001, *Website
+//! functions* 1) and the terms of the trial download (RFC-0008 §6, ADR-0127). The home page
+//! shows the waitlist form until a release is *Publik*, then the 'Coba Gratis 14 Hari' button in
+//! its place (RFC-0008 §4, ADR-0126 §1).
 
 use askama::Template;
 use axum::extract::rejection::QueryRejection;
@@ -68,6 +69,16 @@ pub struct PrivacyTemplate {
     pub retention_months: u32,
 }
 
+/// *Syarat & Ketentuan*: the terms of the free trial download, offered by SistemTokoBangunan
+/// with the site's contacts (ADR-0127 §1).
+#[derive(Template)]
+#[template(path = "terms.html")]
+pub struct TermsTemplate {
+    pub base_url: String,
+    pub whatsapp_number: String,
+    pub contact_email: String,
+}
+
 /// The page for an address that does not exist.
 #[derive(Template)]
 #[template(path = "not_found.html")]
@@ -115,13 +126,23 @@ pub async fn home(
     })
 }
 
-/// `GET /privasi`: what is collected from the waitlist, why, and for how long.
+/// `GET /privasi`: what is collected from the waitlist and *Coba Gratis* forms, why, and for how
+/// long.
 pub async fn privacy(State(state): State<AppState>) -> Response {
     render(&PrivacyTemplate {
         base_url: state.config.base_url.clone(),
         whatsapp_number: state.config.whatsapp_number.clone(),
         contact_email: state.config.contact_email.clone(),
         retention_months: lead::LEAD_RETENTION_MONTHS,
+    })
+}
+
+/// `GET /syarat`: the terms of the trial download.
+pub async fn terms(State(state): State<AppState>) -> Response {
+    render(&TermsTemplate {
+        base_url: state.config.base_url.clone(),
+        whatsapp_number: state.config.whatsapp_number.clone(),
+        contact_email: state.config.contact_email.clone(),
     })
 }
 

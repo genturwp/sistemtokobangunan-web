@@ -1,9 +1,10 @@
 # Deploying stb-web
 
 How to run sistemtokobangunan.com on one server: the `stb-web` binary under systemd, Caddy in
-front for HTTPS, a daily database backup by cron (RFC-0001, ADR-0003 in the wiki), and the
+front for HTTPS, a daily database backup by cron (RFC-0001, ADR-0003 in the wiki), the
 licence signer `stb-signer`, the only process that reads the licence private key (ADR-0004,
-ADR-0105).
+ADR-0105), and the back office at `/admin` with its installers folder (RFC-0008, ADR-0124 to
+ADR-0127).
 
 | File | Installed as |
 |---|---|
@@ -25,7 +26,8 @@ Do not deploy publicly until the owner has:
 1. **chosen the VPS** provider and region (wiki OQ-128);
 2. **confirmed the domain** `sistemtokobangunan.com`: registered, and who holds it (RFC-0001
    open question 10);
-3. **reviewed the privacy text** at `/privasi` (`templates/privacy.html`).
+3. **approved the policy texts** at `/privasi` and `/syarat` (`templates/privacy.html`,
+   `templates/terms.html`; ADR-0127 §5). They are not legal advice.
 
 ## Server prerequisites
 
@@ -98,6 +100,8 @@ sudo install -d -o root -g root -m 0755 /opt/stb-web /opt/stb-web/static /etc/st
 # directory, which only it can enter.
 sudo useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin stb-signer
 sudo install -d -o stb-signer -g root -m 0700 /etc/stb-signer
+# The installers the back office's Rilis uploads (STB_RELEASES_DIR, ADR-0125 §4).
+sudo install -d -o stb -g stb -m 0750 /var/lib/stb-web/releases
 ```
 
 `stb-signer` runs with group `stb` (its unit says `Group=stb`), so the socket it creates is
@@ -106,8 +110,12 @@ that; systemd sets the group. The unit makes `/run/stb-signer` (0750) and `/var/
 (0700) itself.
 
 `/var/lib/stb-web` must exist before the service starts: the unit lists it in
-`ReadWritePaths=`. The service itself cannot write `/var/backups/stb-web` (only the cron job,
-outside the sandbox, writes there), so a compromised web process cannot delete the backups.
+`ReadWritePaths=`, which also covers `/var/lib/stb-web/releases`. `stb-web serve` refuses to
+start unless the releases folder exists (it logs "STB_RELEASES_DIR is not an existing
+directory"), so it is made here, before the first start.
+
+The service itself cannot write `/var/backups/stb-web` (only the cron job, outside the sandbox,
+writes there), so a compromised web process cannot delete the backups.
 
 ## 3. Binary and static files
 
@@ -149,6 +157,9 @@ write that header itself.
 `STB_LICENCE_PUBLIC_KEY` is the **public** key `stb-signer keygen` printed (step 5a); never the
 seed. `stb-web` checks every signature the signer returns with it, and refuses to start when
 either is missing or the key is not 32 bytes of base32 (the placeholder is refused).
+
+`STB_RELEASES_DIR` is `/var/lib/stb-web/releases`, the folder made in step 2. It may be left
+out (that path is the default); `env.example` writes it so the file says where installers are.
 
 The file is owned by `stb` because the backup cron job and the licence commands run as `stb`
 and read it. It holds no password today; keep it 0600 anyway, since later plans add secrets
@@ -305,6 +316,16 @@ nosniff` and `Referrer-Policy: strict-origin-when-cross-origin`. It does **not**
 working on the final domain, HSTS can be added to the `header` block (for example
 `Strict-Transport-Security "max-age=31536000"`).
 
+**Do not turn on Caddy's access log for this site** (the Caddyfile has no `log` directive, and
+should keep none). Secrets travel in addresses: one-time download tokens (`/unduh/<token>` and
+`/coba-gratis/terima-kasih?unduh=<token>`) and pilot codes (`/coba-gratis/pilot/<code>`). An
+access log would keep them, readable by whoever reads the logs. If logs are ever needed, strip
+the path and query of those routes first.
+
+Caddy sets no limit on the size of a request body, so an installer upload reaches `stb-web`
+whole, and `stb-web` refuses one over 25 MiB with the form and 'File lebih dari 25 MB.' (step 8
+checks this).
+
 ## 7. Daily backup
 
 ```sh
@@ -328,6 +349,31 @@ files beside it; delete them with the file. To inspect a nightly backup, copy it
 first rather than opening it in place.
 
 The next morning, `journalctl -t stb-web-backup` shows the night's run.
+
+The same file runs **`lead-expire`** at 02:30 WIB (19:30 UTC) as `stb` (ADR-0126 §5): it deletes
+the leads not in status `beli` whose last sign-up is 12 calendar months old or more, with their
+download tokens, and writes **one `admin_log` row per run** (action `lead_expire`, the count only,
+even when the count is 0). It prints only `deleted N leads`, under the tag
+`stb-web-lead-expire`: `journalctl -t stb-web-lead-expire` shows each night's run. Check it once
+by hand:
+
+```sh
+sudo -u stb sh -c 'set -a && . /etc/stb-web/env && set +a && /opt/stb-web/stb-web lead-expire'
+                                                    # expect: deleted 0 leads (or a count)
+```
+
+**Installers are not in the database backup.** The backup holds the `release` rows (version,
+size, SHA-256, state); the `.exe` files in `/var/lib/stb-web/releases` are not copied by the
+cron job. Keep each installer's signed file elsewhere too (it is the build's output, on the
+laptop), so it can be uploaded again after losing the server.
+
+**The privacy page promises that deleted data leaves the backups** within 15 days (`/privasi`:
+'Data yang dihapus juga hilang dari cadangan harian kami paling lambat 15 hari kemudian.'). The
+cron job keeps it on the server; the owner keeps it elsewhere:
+
+- the off-site copy keeps no file longer than the server does: mirror the folder with deletes
+  (for example `rsync -a --delete`), not an archive that only grows;
+- delete `pre-update-*.db` (below) and any hand-made backup within 14 days.
 
 **Off-site copy: the owner's step.** The backups sit on the same VPS as the database, so they
 do not survive losing the server. The owner copies `/var/backups/stb-web/` off the server
@@ -357,12 +403,26 @@ ssh HOST 'sudo cat /var/lib/stb-signer/signatures.log' > signatures-$(date +%Y%m
    sudo rm /var/lib/stb-web/check.csv
    ```
 
-3. Delete the test row. There is no command for this yet; use `sqlite3` while the service runs
+3. Delete the test row: in the back office, *Prospek*, open it and press 'Hapus data' (see
+   *Back office* below). Before the back office exists, use `sqlite3` while the service runs
    (SQLite WAL allows it), with the test row's stored WhatsApp number (`+628…`):
 
    ```sh
    sudo -u stb sqlite3 /var/lib/stb-web/stb.db "DELETE FROM lead WHERE kind = 'waitlist' AND whatsapp = '+628XXXXXXXXXX';"
    ```
+
+4. The back office, once an account exists (*Back office* below). On the laptop, sign in at
+   `https://sistemtokobangunan.com/admin`, then on *Rilis*:
+   - upload a file **over 25 MB** and check the form answers 'File lebih dari 25 MB.' (not a
+     502 from Caddy) and that `/var/lib/stb-web/releases` holds no new file
+     (`sudo ls -la /var/lib/stb-web/releases`);
+   - upload a test installer (a signed `.exe` under 25 MB), press 'Jadikan Pilot', open the
+     pilot address it shows once on a phone, fill in the form, download, and check the file
+     arrives as `SistemTokoBangunan-Setup-<version>.exe`;
+   - open the same download link again: the page says 'Tautan unduhan ini sudah dipakai atau
+     sudah tidak berlaku.';
+   - 'Tarik' the release (the pilot address now answers 404), then 'Hapus' it; on *Prospek*,
+     'Hapus data' the test lead.
 
 ## Licence commands
 
@@ -421,6 +481,37 @@ there are kept in both; the example leaves them off. Keep them elsewhere, or acc
 
 Wrong arguments print the usage with exit 2; a refusal prints `error: …` with exit 1.
 
+## Back office
+
+The back office is `https://sistemtokobangunan.com/admin` (*Prospek*, *Rilis*, *Pesan WhatsApp*;
+ADR-0124). It has no sign-up page: accounts are made on the server with the `stb` shell function
+of *Licence commands* above. Sign-in asks for the username, the password and a code from the
+authenticator app.
+
+```sh
+stb admin-create <username>             # with the owner present: see below
+stb admin-reset-password <username>     # a forgotten password; ends the account's sessions
+stb admin-reset-totp <username>         # a lost phone: a new key; ends the account's sessions
+```
+
+- **`admin-create` runs with the owner present.** It asks for the password twice (at least 12
+  characters, not shown while typed), then prints the TOTP key as Base32 and as an
+  `otpauth://` link. The owner adds it to the authenticator app on their phone (as a
+  time-based key) and reads back one code; the account is saved only when that code is right.
+  The key is never shown again (the server keeps it in the database): clear the terminal
+  afterwards (`clear`), and do not paste it into chat or notes. `admin-reset-totp` works the same way.
+- The username (3 to 32 characters of `a-z`, `0-9`, `.`, `_`, `-`) lands in sudo's log and the
+  shell history; the password and the code do not, since they are typed at the prompts.
+- **If typing becomes invisible** after pressing Ctrl+C at a hidden password prompt, run
+  `stty echo` (Ctrl+C stops the command before it can turn echo back on).
+- **Sign-in limits** (ADR-0124 §4): 5 failed sign-ins per client address, and 5 per username,
+  in 15 minutes. Anyone who knows the admin username can therefore lock it for 15 minutes with
+  5 wrong tries. `admin-reset-password` does **not** lift the lock (the counters live in the
+  running `stb-web`, not in the database). Waiting 15 minutes lifts it, and so does
+  `sudo systemctl restart stb-web`, which starts the counters from zero.
+- Each account command, each sign-in (failed ones too) and each change in the back office
+  writes an `admin_log` row. The log never holds a lead's notes or contact details, a password or a code.
+
 ## Routine checks (weekly)
 
 The backup cron job's failures go only to the journal; nobody is notified. Once a week:
@@ -428,6 +519,7 @@ The backup cron job's failures go only to the journal; nobody is notified. Once 
 ```sh
 ls -lt /var/backups/stb-web | head                      # newest stb-YYYYMMDD.db is from last night
 journalctl -t stb-web-backup --since "-7 days"          # look for errors from the backup runs
+journalctl -t stb-web-lead-expire --since "-7 days"     # one "deleted N leads" a night
 ```
 
 If last night's file is missing or the journal shows errors, run the manual backup check in
@@ -513,6 +605,40 @@ This release adds the signer, two required variables and migration 2 (the `licen
    ```
 
    The same `licence-open` works on the server: `stb licence-open <file>`.
+
+### First deploy of the back office (this release)
+
+This release adds migration 3 (the back office's tables and the new `lead` columns), the
+installers folder that `serve` needs before it starts, the `/syarat` page, the new `/privasi`
+and a new cron line. Its first update follows this order:
+
+1. **The owner approves the texts** of `/privasi` and `/syarat` (*Before going live*, item 3).
+   The new `/privasi` must be live before any release is made *Pilot* or *Publik*: the trial
+   form's consent links to it, and the old text does not mention the trial.
+2. Build (step 1) and take the pre-update backup (the first line of *Updating to a new
+   version*); keep the old binary (`sudo cp /opt/stb-web/stb-web /opt/stb-web/stb-web.old`).
+3. **Make the installers folder before the restart**, or the new `stb-web` does not start:
+
+   ```sh
+   sudo install -d -o stb -g stb -m 0750 /var/lib/stb-web/releases
+   ```
+
+4. Add `STB_RELEASES_DIR=/var/lib/stb-web/releases` to `/etc/stb-web/env` (step 4).
+5. Install both binaries and the static files (the block of *Updating to a new version*:
+   `static/site.css` changed), install the new cron file (step 7), then
+   `sudo systemctl restart stb-signer stb-web` and check `/healthz`.
+6. Check the pages: `https://sistemtokobangunan.com/syarat` and `/privasi` show the approved
+   texts and the footer links; the home page still shows the waitlist form (no release is
+   *Publik* yet).
+7. **`stb admin-create <username>` with the owner present** (*Back office* above), then sign in
+   at `https://sistemtokobangunan.com/admin` from the owner's laptop.
+8. The live check of step 8, item 4: the upload over 25 MB first, then the pilot round trip.
+9. Run `lead-expire` once by hand (step 7) and check `journalctl -t stb-web-lead-expire` the
+   next morning.
+
+Rolling this release back has not been written or tried: the older binary refuses a database at
+schema version 3. Restoring the pre-update backup with the old binary works, but loses the
+sign-ups and changes made since.
 
 ### Rolling back the licence release
 
@@ -687,6 +813,33 @@ step 2 brought back. Then start the service:
 sudo systemctl start stb-web
 curl -s http://127.0.0.1:8080/healthz         # expect: ok
 ```
+
+### Leads and installers after a restore
+
+Straight after the service starts again:
+
+- **Leads deleted since the backup come back**: those deleted with 'Hapus data' on request,
+  and those `lead-expire` removed (it removes these again the next night). List the requested
+  ones: the set-aside file's `admin_log` has them as `prospek_hapus` rows (`lead #<id>`) after
+  the backup's time:
+
+  ```sh
+  sudo -u stb sqlite3 "$ASIDE" "SELECT at, subject FROM admin_log WHERE action = 'prospek_hapus' ORDER BY at;"
+  ```
+
+  Delete each again: open `https://sistemtokobangunan.com/admin/prospek/<id>` and press
+  'Hapus data'.
+- **The installers folder is not restored** with the database. Compare the two:
+
+  ```sh
+  sudo -u stb sqlite3 /var/lib/stb-web/stb.db 'SELECT id, version, state, sha256 FROM release;'
+  sudo sha256sum /var/lib/stb-web/releases/release-*.exe
+  ```
+
+  Each row needs its `release-<id>.exe` with the same SHA-256. A row whose file is missing or
+  different cannot be downloaded correctly: 'Tarik' it if it is *Pilot* or *Publik*, 'Hapus' it
+  and upload the installer again. A file with no row is left over from an upload after the
+  backup: delete it.
 
 A backup from before the licence release has no licence tables (and no counter); restore one
 only to roll back that release (above). Going forward again from it would start the counter at
