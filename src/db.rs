@@ -49,6 +49,9 @@ impl Db {
         // `journal_mode` answers with the mode in force ("memory" for an in-memory database).
         let _mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
         conn.pragma_update(None, "foreign_keys", true)?;
+        // Overwrite deleted content with zeros, so a deleted lead's bytes do not stay in free
+        // pages, which the online backup copies (the /privasi promise, ADR-0126 §5).
+        conn.pragma_update(None, "secure_delete", true)?;
         conn.busy_timeout(BUSY_TIMEOUT)?;
         migrate(&mut conn)?;
         Ok(Db {
@@ -133,7 +136,7 @@ mod tests {
         let file = TempDbFile::new("pragmas");
         let path = file.0.clone();
         let db = Db::open(&path).unwrap();
-        let (journal_mode, foreign_keys, busy_timeout) = db
+        let (journal_mode, foreign_keys, busy_timeout, secure_delete) = db
             .call(|conn| {
                 let journal_mode: String =
                     conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
@@ -141,7 +144,9 @@ mod tests {
                     conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
                 let busy_timeout: i64 =
                     conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
-                Ok((journal_mode, foreign_keys, busy_timeout))
+                let secure_delete: i64 =
+                    conn.query_row("PRAGMA secure_delete", [], |row| row.get(0))?;
+                Ok((journal_mode, foreign_keys, busy_timeout, secure_delete))
             })
             .await
             .unwrap();
@@ -149,6 +154,8 @@ mod tests {
         assert_eq!(journal_mode, "wal");
         assert_eq!(foreign_keys, 1);
         assert_eq!(busy_timeout, 5000);
+        // Deleted leads leave no bytes in free pages, which the online backup would copy.
+        assert_eq!(secure_delete, 1);
     }
 
     #[tokio::test]

@@ -373,7 +373,25 @@ cron job keeps it on the server; the owner keeps it elsewhere:
 
 - the off-site copy keeps no file longer than the server does: mirror the folder with deletes
   (for example `rsync -a --delete`), not an archive that only grows;
-- delete `pre-update-*.db` (below) and any hand-made backup within 14 days.
+- delete `pre-update-*.db` (below) and any hand-made backup within 14 days;
+- delete the set-aside `stb.db.broken-<time>*` files of a restore (the file, its `-wal` and
+  `-shm`) within 14 days, once what they are kept for is done (*Leads and installers after a
+  restore*). They sit in `/var/lib/stb-web`, which the cron job never prunes.
+
+The cron job deletes old backups **only after a night's backup succeeds**, so that failing
+backups never empty the folder. On a full disk or a backup error, files older than 15 days stay
+until someone looks; the weekly check (*Routine checks*) looks for them:
+
+```sh
+find /var/backups/stb-web -maxdepth 1 -name 'stb-*.db' -mtime +14     # expect: no output
+```
+
+If it prints files, fix the backup first (the manual check above must work), then delete the
+files it printed (`sudo find /var/backups/stb-web -maxdepth 1 -name 'stb-*.db' -mtime +14 -delete`).
+
+`stb-web` also has SQLite overwrite a deleted row with zeros (`secure_delete`), so the bytes of
+a deleted lead are not carried into later backups in free pages. A delete by hand with
+`sqlite3` does not do this unless it starts with `PRAGMA secure_delete = ON;` (step 8 does).
 
 **Off-site copy: the owner's step.** The backups sit on the same VPS as the database, so they
 do not survive losing the server. The owner copies `/var/backups/stb-web/` off the server
@@ -408,7 +426,7 @@ ssh HOST 'sudo cat /var/lib/stb-signer/signatures.log' > signatures-$(date +%Y%m
    (SQLite WAL allows it), with the test row's stored WhatsApp number (`+628…`):
 
    ```sh
-   sudo -u stb sqlite3 /var/lib/stb-web/stb.db "DELETE FROM lead WHERE kind = 'waitlist' AND whatsapp = '+628XXXXXXXXXX';"
+   sudo -u stb sqlite3 /var/lib/stb-web/stb.db "PRAGMA secure_delete = ON; DELETE FROM lead WHERE kind = 'waitlist' AND whatsapp = '+628XXXXXXXXXX';"
    ```
 
 4. The back office, once an account exists (*Back office* below). On the laptop, sign in at
@@ -520,10 +538,16 @@ The backup cron job's failures go only to the journal; nobody is notified. Once 
 ls -lt /var/backups/stb-web | head                      # newest stb-YYYYMMDD.db is from last night
 journalctl -t stb-web-backup --since "-7 days"          # look for errors from the backup runs
 journalctl -t stb-web-lead-expire --since "-7 days"     # one "deleted N leads" a night
+find /var/backups/stb-web -maxdepth 1 -name 'stb-*.db' -mtime +14   # expect: no output
+ls -l /var/lib/stb-web | grep broken                    # expect: nothing older than 14 days
 ```
 
 If last night's file is missing or the journal shows errors, run the manual backup check in
-step 7 and fix the cause before the 14-day retention deletes the last good backups.
+step 7 and fix the cause before the 14-day retention deletes the last good backups. If the
+`find` line prints files, the pruning has stopped with the backups: once the backup works
+again, delete those files (`sudo find … -mtime +14 -delete`, step 7), because the privacy page
+promises deleted data leaves the backups within 15 days. Delete set-aside `stb.db.broken-*`
+files older than 14 days (step 7).
 
 ## Updating to a new version
 
@@ -691,8 +715,9 @@ If the block stops part-way, the service stays stopped and the old files are whe
 last successful step left them (still `stb.db*`, or moved to `stb.db.broken-<time>*`); move
 them back or finish the steps by hand. The moved files keep SQLite's naming (`<name>`,
 `<name>-wal`), so `sqlite3` opens the old database with its WAL. **Keep the set-aside
-`stb.db.broken-<time>*` files**: sign-ups and licence changes made after the backup exist only
-there.
+`stb.db.broken-<time>*` files** until the steps below are done: sign-ups and licence changes
+made after the backup exist only there. They hold every lead present at the restore, so they
+are deleted within 14 days (end of *Leads and installers after a restore*).
 
 ### Licence state, before starting again
 
@@ -840,6 +865,15 @@ Straight after the service starts again:
   different cannot be downloaded correctly: 'Tarik' it if it is *Pilot* or *Publik*, 'Hapus' it
   and upload the installer again. A file with no row is left over from an upload after the
   backup: delete it.
+
+**Then delete the set-aside files**, within 14 days of the restore, once the licence merge
+(*Licence state, before starting again*) and the re-deletions above are confirmed. They hold
+every lead present at the restore, and the privacy page promises deleted data is gone within
+15 days:
+
+```sh
+sudo rm -f "$ASIDE" "$ASIDE-wal" "$ASIDE-shm"
+```
 
 A backup from before the licence release has no licence tables (and no counter); restore one
 only to roll back that release (above). Going forward again from it would start the counter at
