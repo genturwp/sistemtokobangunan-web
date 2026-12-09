@@ -3,15 +3,20 @@
 //! commands `licence-create`, `licence-show`, `licence-change`, `licence-block`,
 //! `licence-sign-request` (ADR-0105 §6; RFC-0006 *The website*; plan 27 Task 7),
 //! `licence-unblock` (ADR-0108; plan 29 Task 3) and
-//! `licence-open`, which checks a licence or notice text with the public key (ruling Z25).
+//! `licence-open`, which checks a licence or notice text with the public key (ruling Z25),
+//! and the back-office account commands `admin-create`, `admin-reset-password` and
+//! `admin-reset-totp` (ADR-0124 §1; RFC-0008 §2; website plan 2 Task 1), and `lead-expire`,
+//! the daily 12-month cleanup of leads (ADR-0126 §5; plan 2 Task 5).
 //!
 //! Nothing here prints or logs lead data: callers report only counts and file paths. The
 //! licence commands show a key's store and buyer to the operator who asked for that key, never
-//! its WhatsApp number, and never log anything about it.
+//! its WhatsApp number, and never log anything about it. The account commands never print or
+//! log a password; they print the new TOTP secret once, to the operator who is setting it up.
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use rusqlite::backup::{Backup, StepResult};
 use rusqlite::{Connection, TransactionBehavior};
@@ -21,6 +26,7 @@ use time::format_description::well_known::Rfc3339;
 use time::macros::{format_description, offset};
 use time::{Date, Month, OffsetDateTime};
 
+use crate::auth::{self, account, password, totp};
 use crate::db::Db;
 use crate::licence::issue::{self, IssueError};
 use crate::licence::rules::{self, Decision, MOVES_PER_YEAR};
@@ -99,6 +105,25 @@ pub enum AdminError {
         #[source]
         source: LicenceError,
     },
+    #[error("the username must be 3 to 32 characters of a-z, 0-9, '.', '_' and '-'")]
+    Username,
+    #[error("the username {0} is taken")]
+    UsernameTaken(String),
+    #[error("no account {0}")]
+    UnknownUser(String),
+    #[error("the password must have at least {} characters", password::MIN_CHARS)]
+    PasswordTooShort,
+    #[error("the two passwords differ")]
+    PasswordMismatch,
+    #[error(
+        "the code is wrong or too late; nothing is saved. Delete the authenticator entry you \
+         just added, then run the command again (it makes a new secret)"
+    )]
+    WrongCode,
+    #[error("cannot read or write the terminal: {0}")]
+    Terminal(#[source] std::io::Error),
+    #[error("{0}")]
+    Auth(#[from] auth::AuthError),
 }
 
 /// Byte-order mark written first, so Excel reads the file as UTF-8.
@@ -226,6 +251,26 @@ pub fn backup(db: &Db, dest: &Path) -> Result<(), AdminError> {
         let _ = std::fs::remove_file(dest);
         AdminError::from(error)
     })
+}
+
+/// `lead-expire`: deletes the leads past retention ([`crate::prospek::expire`], ADR-0126 §5) and
+/// writes one `admin_log` row (`lead_expire`, no user) with the count only, in one
+/// transaction. Returns the count; never any lead data.
+pub fn lead_expire(db: &Db, now: OffsetDateTime) -> Result<usize, AdminError> {
+    let mut conn = db.lock_blocking();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let deleted = crate::prospek::expire(&tx, now)?;
+    auth::log::write(
+        &tx,
+        &auth::stored_time(now)?,
+        None,
+        "lead_expire",
+        "lead",
+        None,
+        Some(&serde_json::json!({ "deleted": deleted })),
+    )?;
+    tx.commit()?;
+    Ok(deleted)
 }
 
 // ---- Licence server commands (ADR-0105 §6) ---------------------------------------------------
@@ -798,6 +843,187 @@ pub fn licence_open(file: &Path, public_key: &[u8; 32]) -> Result<String, AdminE
     Ok(shown)
 }
 
+// ---- Back-office account commands (ADR-0124 §1) -----------------------------------------------
+
+/// Where the account commands read a password (without echo) and a line (the TOTP code).
+/// `main` reads the terminal (ruling W1); tests script the answers.
+pub trait Prompt {
+    /// Shows `label` and reads a line that is not echoed.
+    fn secret(&mut self, label: &str) -> io::Result<String>;
+    /// Shows `label` and reads a line.
+    fn line(&mut self, label: &str) -> io::Result<String>;
+}
+
+/// `admin-create <username>`: asks for the password twice, writes the TOTP `secret` to `out` as
+/// Base32 and as an `otpauth://` line, asks for one code and saves the account only if the code
+/// is right (ADR-0124 §1), with an `akun_buat` admin-log row in the same transaction.
+///
+/// `now` is when the command started; the code is checked at `now` plus the time spent at the
+/// prompts, so a slow operator is not refused for the clock having moved on. `main` makes
+/// `secret` with [`totp::new_secret`] (ruling W2).
+pub fn admin_create(
+    db: &Db,
+    username: &str,
+    secret: [u8; 20],
+    prompt: &mut dyn Prompt,
+    out: &mut dyn Write,
+    now: OffsetDateTime,
+) -> Result<(), AdminError> {
+    let started = Instant::now();
+    if !account::valid_username(username) {
+        return Err(AdminError::Username);
+    }
+    if account::by_name(&db.lock_blocking(), username)?.is_some() {
+        return Err(AdminError::UsernameTaken(username.to_owned()));
+    }
+    let password = new_password(prompt)?;
+    show_secret(out, username, &secret)?;
+    let step = confirm_code(prompt, &secret, now, started)?;
+    let phc = password::hash(&password)?;
+    let now = now + started.elapsed();
+
+    let mut conn = db.lock_blocking();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let id = account::create(&tx, username, &phc, &secret, step, now).map_err(|error| {
+        // Made by another run between the check above and now.
+        if error.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation) {
+            AdminError::UsernameTaken(username.to_owned())
+        } else {
+            AdminError::Sqlite(error)
+        }
+    })?;
+    let after = serde_json::json!({ "id": id, "username": username, "role": "owner" });
+    auth::log::write(
+        &tx,
+        &auth::stored_time(now)?,
+        None,
+        "akun_buat",
+        username,
+        None,
+        Some(&after),
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// `admin-reset-password <username>`: asks for the new password twice, stores its hash, ends
+/// the account's sessions and logs `akun_reset_sandi`, in one transaction.
+pub fn admin_reset_password(
+    db: &Db,
+    username: &str,
+    prompt: &mut dyn Prompt,
+    now: OffsetDateTime,
+) -> Result<(), AdminError> {
+    let started = Instant::now();
+    let user = find_account(db, username)?;
+    let password = new_password(prompt)?;
+    let phc = password::hash(&password)?;
+    let now = now + started.elapsed();
+
+    let mut conn = db.lock_blocking();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    account::set_password(&tx, user.id, &phc)?;
+    auth::log::write(
+        &tx,
+        &auth::stored_time(now)?,
+        None,
+        "akun_reset_sandi",
+        username,
+        None,
+        None,
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// `admin-reset-totp <username>` (a lost phone): shows the new `secret` like
+/// [`admin_create`], asks for one code from it, then stores it, ends the account's sessions and
+/// logs `akun_reset_totp`, in one transaction. A wrong code changes nothing.
+pub fn admin_reset_totp(
+    db: &Db,
+    username: &str,
+    secret: [u8; 20],
+    prompt: &mut dyn Prompt,
+    out: &mut dyn Write,
+    now: OffsetDateTime,
+) -> Result<(), AdminError> {
+    let started = Instant::now();
+    let user = find_account(db, username)?;
+    show_secret(out, username, &secret)?;
+    let step = confirm_code(prompt, &secret, now, started)?;
+    let now = now + started.elapsed();
+
+    let mut conn = db.lock_blocking();
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    account::set_totp(&tx, user.id, &secret, step)?;
+    auth::log::write(
+        &tx,
+        &auth::stored_time(now)?,
+        None,
+        "akun_reset_totp",
+        username,
+        None,
+        None,
+    )?;
+    tx.commit()?;
+    Ok(())
+}
+
+/// The account `username`, or [`AdminError::UnknownUser`].
+fn find_account(db: &Db, username: &str) -> Result<account::AdminUser, AdminError> {
+    account::by_name(&db.lock_blocking(), username)?
+        .ok_or_else(|| AdminError::UnknownUser(username.to_owned()))
+}
+
+/// Asks for a new password twice: at least [`password::MIN_CHARS`] characters, both the same.
+fn new_password(prompt: &mut dyn Prompt) -> Result<String, AdminError> {
+    let password = prompt
+        .secret(&format!(
+            "New password (at least {} characters): ",
+            password::MIN_CHARS
+        ))
+        .map_err(AdminError::Terminal)?;
+    if password.chars().count() < password::MIN_CHARS {
+        return Err(AdminError::PasswordTooShort);
+    }
+    let again = prompt
+        .secret("The same password again: ")
+        .map_err(AdminError::Terminal)?;
+    if again != password {
+        return Err(AdminError::PasswordMismatch);
+    }
+    Ok(password)
+}
+
+/// Writes the TOTP secret for the authenticator app: Base32 to type in, and the `otpauth://`
+/// line for apps that take one.
+fn show_secret(out: &mut dyn Write, username: &str, secret: &[u8]) -> Result<(), AdminError> {
+    let b32 = auth::base32::encode(secret);
+    writeln!(
+        out,
+        "TOTP secret for {username} (add it to the authenticator app as a time-based key):\n  \
+         {b32}\nor as a link:\n  {}",
+        totp::otpauth_uri(username, &b32)
+    )
+    .and_then(|()| out.flush())
+    .map_err(AdminError::Terminal)
+}
+
+/// Asks for the code the app now shows and returns its step: the secret is confirmed. The code
+/// is checked at the time it was typed: `started_at` plus the time since `started`.
+fn confirm_code(
+    prompt: &mut dyn Prompt,
+    secret: &[u8],
+    started_at: OffsetDateTime,
+    started: Instant,
+) -> Result<i64, AdminError> {
+    let code = prompt
+        .line("The 6-digit code the app shows: ")
+        .map_err(AdminError::Terminal)?;
+    let typed_at = started_at + started.elapsed();
+    totp::verify(secret, &code, typed_at.unix_timestamp(), None).ok_or(AdminError::WrongCode)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -983,7 +1209,7 @@ mod tests {
             .lock_blocking()
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 2);
+        assert_eq!(version, 3);
     }
 
     #[test]
@@ -1095,7 +1321,7 @@ mod tests {
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!((version, rows), (2, 1));
+        assert_eq!((version, rows), (3, 1));
     }
 
     #[test]

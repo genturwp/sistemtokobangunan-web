@@ -1,7 +1,9 @@
-//! Leads (*Prospek*): waitlist sign-ups (RFC-0001 phase 0).
+//! Leads (*Prospek*): waitlist sign-ups (RFC-0001 phase 0) and *Coba Gratis* trial sign-ups
+//! (RFC-0008 §4, ADR-0126 §2).
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, TransactionBehavior, params};
 use serde::Deserialize;
+use time::OffsetDateTime;
 
 /// Months a lead that never buys is kept after sign-up (RFC-0001, open question 20).
 pub const LEAD_RETENTION_MONTHS: u32 = 12;
@@ -125,17 +127,20 @@ fn is_plausible_email(email: &str) -> bool {
             .is_some_and(|(local, domain)| !local.is_empty() && domain.contains('.'))
 }
 
-/// Stores a waitlist sign-up once per WhatsApp number. A number already on the waitlist is left
-/// as it was (first sign-up wins) and reported as [`RegisterOutcome::AlreadyRegistered`].
-/// `now_rfc3339` is recorded as both the consent time and the creation time.
+/// Stores a waitlist sign-up once per WhatsApp number. A number already on the waitlist keeps
+/// its first sign-up's details; only its `last_signup_at` moves to `now_rfc3339` (ruling W8),
+/// and it is reported as [`RegisterOutcome::AlreadyRegistered`]. A new sign-up records
+/// `now_rfc3339` as its consent, creation and last sign-up time.
 pub fn register_waitlist(
     conn: &mut Connection,
     v: &ValidWaitlist,
     now_rfc3339: &str,
 ) -> rusqlite::Result<RegisterOutcome> {
-    let inserted = conn.execute(
-        "INSERT INTO lead (kind, name, whatsapp, store_name, email, consent_at, source, created_at)
-         VALUES ('waitlist', ?1, ?2, ?3, ?4, ?5, ?6, ?5)
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let inserted = tx.execute(
+        "INSERT INTO lead (kind, name, whatsapp, store_name, email, consent_at, source, created_at,
+                           last_signup_at)
+         VALUES ('waitlist', ?1, ?2, ?3, ?4, ?5, ?6, ?5, ?5)
          ON CONFLICT (kind, whatsapp) DO NOTHING",
         params![
             v.name,
@@ -146,11 +151,50 @@ pub fn register_waitlist(
             v.source
         ],
     )?;
-    Ok(if inserted == 1 {
+    let outcome = if inserted == 1 {
         RegisterOutcome::Created
     } else {
+        tx.execute(
+            "UPDATE lead SET last_signup_at = ?2 WHERE kind = 'waitlist' AND whatsapp = ?1",
+            params![v.whatsapp, now_rfc3339],
+        )?;
         RegisterOutcome::AlreadyRegistered
-    })
+    };
+    tx.commit()?;
+    Ok(outcome)
+}
+
+/// Stores a *Coba Gratis* sign-up as a `trial` lead at `now` and returns its id (ADR-0126 §2).
+///
+/// A new number is inserted with `source` (the visit's `utm_source`, or `pilot` on the pilot
+/// address). A number already a trial lead is updated: the name, store, email and consent time
+/// become this form's, `last_signup_at` and `updated_at` become `now`, a `tidak tertarik` lead
+/// is `baru` again (they came back), and the notes, the first source, the creation time and any
+/// other status stay. A waitlist row with the same number is a different lead and is not
+/// touched. One statement, so it runs inside the caller's transaction or on its own.
+pub fn register_trial(
+    conn: &Connection,
+    v: &ValidWaitlist,
+    source: Option<&str>,
+    now: OffsetDateTime,
+) -> rusqlite::Result<i64> {
+    let at = crate::auth::stored_time(now)?;
+    conn.query_row(
+        "INSERT INTO lead (kind, name, whatsapp, store_name, email, consent_at, source, created_at,
+                           last_signup_at)
+         VALUES ('trial', ?1, ?2, ?3, ?4, ?5, ?6, ?5, ?5)
+         ON CONFLICT (kind, whatsapp) DO UPDATE SET
+           name = excluded.name,
+           store_name = excluded.store_name,
+           email = excluded.email,
+           consent_at = excluded.consent_at,
+           last_signup_at = excluded.last_signup_at,
+           updated_at = excluded.last_signup_at,
+           status = CASE status WHEN 'tidak tertarik' THEN 'baru' ELSE status END
+         RETURNING id",
+        params![v.name, v.whatsapp, v.store_name, v.email, at, source],
+        |row| row.get(0),
+    )
 }
 
 #[cfg(test)]
@@ -453,6 +497,125 @@ mod tests {
         assert_eq!(count, 1);
         assert_eq!(name, "Budi Santoso");
         assert_eq!(created_at, NOW);
+    }
+
+    fn signup_times(conn: &Connection) -> Vec<(String, Option<String>, Option<String>)> {
+        let mut stmt = conn
+            .prepare("SELECT created_at, last_signup_at, updated_at FROM lead ORDER BY id")
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn repeated_waitlist_moves_only_last_signup() {
+        let db = Db::open_in_memory().unwrap();
+        let mut conn = db.lock_blocking();
+        register_waitlist(&mut conn, &valid(), NOW).unwrap();
+        assert_eq!(signup_times(&conn), [(NOW.into(), Some(NOW.into()), None)]);
+        let again = validate(&WaitlistInput {
+            name: "Orang Lain".into(),
+            ..good_input()
+        })
+        .unwrap();
+        let later = "2026-11-12T00:00:00Z";
+        assert_eq!(
+            register_waitlist(&mut conn, &again, later).unwrap(),
+            RegisterOutcome::AlreadyRegistered
+        );
+        assert_eq!(
+            signup_times(&conn),
+            [(NOW.into(), Some(later.into()), None)]
+        );
+        let name: String = conn
+            .query_row("SELECT name FROM lead", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(name, "Budi Santoso");
+    }
+
+    #[tokio::test]
+    async fn register_trial_inserts_then_updates() {
+        use time::macros::datetime;
+
+        let db = Db::open_in_memory().unwrap();
+        let conn = db.lock_blocking();
+        let t0 = datetime!(2026-12-09 03:04:05.9 UTC);
+        let id = register_trial(&conn, &valid(), Some("pilot"), t0).unwrap();
+        let (kind, source, status): (String, Option<String>, String) = conn
+            .query_row(
+                "SELECT kind, source, status FROM lead WHERE id = ?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (kind.as_str(), source.as_deref(), status.as_str()),
+            ("trial", Some("pilot"), "baru")
+        );
+        let first = "2026-12-09T03:04:05Z";
+        assert_eq!(
+            signup_times(&conn),
+            [(first.into(), Some(first.into()), None)]
+        );
+
+        conn.execute(
+            "UPDATE lead SET status = 'tidak tertarik', notes = 'x' WHERE id = ?1",
+            [id],
+        )
+        .unwrap();
+        let again = validate(&WaitlistInput {
+            name: "Budi S.".into(),
+            whatsapp: "+62 812 3456 7890".into(),
+            email: Some("budi@example.co.id".into()),
+            ..good_input()
+        })
+        .unwrap();
+        let t1 = datetime!(2026-12-10 00:00:00 UTC);
+        assert_eq!(
+            register_trial(&conn, &again, Some("google"), t1).unwrap(),
+            id
+        );
+        let row: (
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            String,
+            String,
+        ) = conn
+            .query_row(
+                "SELECT name, email, source, status, notes, consent_at FROM lead WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        let later = "2026-12-10T00:00:00Z";
+        assert_eq!(
+            row,
+            (
+                "Budi S.".into(),
+                Some("budi@example.co.id".into()),
+                Some("pilot".into()),
+                "baru".into(),
+                "x".into(),
+                later.into(),
+            )
+        );
+        assert_eq!(
+            signup_times(&conn),
+            [(first.into(), Some(later.into()), Some(later.into()))]
+        );
     }
 
     #[tokio::test]

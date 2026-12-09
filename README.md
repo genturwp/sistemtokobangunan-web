@@ -43,11 +43,14 @@ STB_WHATSAPP_NUMBER=6281234567890 \
 STB_CONTACT_EMAIL=halo@example.com \
 STB_SIGNER_SOCKET="$DEVKEYS/stb-signer.sock" \
 STB_LICENCE_PUBLIC_KEY=<the public key printed by keygen> \
+STB_RELEASES_DIR="$DEVKEYS/releases" \
 cargo run -- serve
 ```
 
-Delete the folder when done (`rm -r "$DEVKEYS"`). On macOS a socket path must stay under about
-100 bytes; if `$TMPDIR` makes it longer, use `mktemp -d /tmp/stb.XXXXXX`.
+`serve` refuses to start unless `STB_RELEASES_DIR` is an existing folder, so make it first
+(`mkdir "$DEVKEYS/releases"`). Delete the folder when done (`rm -r "$DEVKEYS"`). On macOS a
+socket path must stay under about 100 bytes; if `$TMPDIR` makes it longer, use
+`mktemp -d /tmp/stb.XXXXXX`.
 
 Then open <http://127.0.0.1:8080/healthz>, which answers `ok`.
 
@@ -61,19 +64,26 @@ Then open <http://127.0.0.1:8080/healthz>, which answers `ok`.
 | `STB_CONTACT_EMAIL` | yes | The site's public contact email, shown as a `mailto:` link next to WhatsApp, e.g. `halo@example.com`. One `@`, a `.` in the domain, no spaces, at most 254 characters. |
 | `STB_SIGNER_SOCKET` | yes | The Unix socket `stb-signer` listens on, e.g. `/run/stb-signer/stb-signer.sock`. |
 | `STB_LICENCE_PUBLIC_KEY` | yes | The licence public key of `kid` 1 in base32, as `stb-signer keygen` printed it; every signature is checked with it. |
+| `STB_RELEASES_DIR` | no | The folder *Rilis* keeps the uploaded installers in, as `release-<id>.exe` (ADR-0125 §4). Default `/var/lib/stb-web/releases`. `serve` refuses to start unless it is an existing directory. The installers are not in the database backup. |
 | `STB_BIND` | no | Address and port to listen on. Default `127.0.0.1:8080`. Keep it on loopback: the licence API's rate limit trusts the `X-Forwarded-For` entry Caddy adds. |
 | `RUST_LOG` | no | Log filter for `tracing-subscriber`. Default `info`. |
 
 ## Owner commands
 
-Both need only `STB_DATABASE_PATH`, whose file must already exist (they never create an empty
+They need only `STB_DATABASE_PATH`, whose file must already exist (they never create an empty
 database; only `serve` does). They print one line (a count and a file name, never lead
 data) and exit 0; errors go to stderr with exit 1; wrong arguments print the usage with exit 2.
 
 ```sh
 STB_DATABASE_PATH=./dev.db cargo run -- waitlist-export waitlist.csv   # UTF-8 CSV for Excel
 STB_DATABASE_PATH=./dev.db cargo run -- backup backup-2026-11-09.db     # refuses an existing file
+STB_DATABASE_PATH=./dev.db cargo run -- lead-expire                     # prints "deleted N leads"
 ```
+
+`lead-expire` (ADR-0126 §5) deletes the leads not in status `beli` whose last sign-up is 12
+calendar months old or more, with their download tokens, and writes one `admin_log` row with the
+count only, in one transaction. The server runs it daily from cron
+(`deploy/stb-web-backup.cron`).
 
 The CSV holds every waitlist sign-up, oldest first. Values starting with `=`, `+`, `-`, `@`, a tab or a
 carriage return (including WhatsApp numbers, `'+628…`) get a leading `'` so a spreadsheet does not run them as
@@ -112,6 +122,28 @@ stb-web licence-open <file>
 - `licence-open` needs only `STB_LICENCE_PUBLIC_KEY`: it opens a licence or notice text from a
   file with the crate's `open`, as the app does, and prints its fields or why it does not open.
 - A `--update-until` before today (Jakarta) prints a warning on stderr; the command proceeds.
+
+## Back-office accounts
+
+The back office (`/admin`, ADR-0124) has no sign-up page: its accounts are made on the server.
+The commands need `STB_DATABASE_PATH` (an existing database) and ask their questions on the
+terminal: passwords without echo, at least 12 characters, typed twice.
+
+```sh
+stb-web admin-create <username>          # password, then the TOTP key to add to the
+                                         # authenticator app, then one code from the app
+stb-web admin-reset-password <username>  # a new password; ends the account's sessions
+stb-web admin-reset-totp <username>      # a lost phone: a new TOTP key and one code from it;
+                                         # ends the account's sessions
+```
+
+- The username is 3 to 32 characters of `a-z`, `0-9`, `.`, `_` and `-`.
+- `admin-create` prints the TOTP key as Base32 and as an `otpauth://` link, and saves the
+  account only after a right code; run it with the owner present, who adds the key to their
+  phone. `admin-reset-totp` likewise changes nothing on a wrong code.
+- Each writes one `admin_log` row (`akun_buat`, `akun_reset_sandi`, `akun_reset_totp`).
+- When stdin is not a terminal, answers are read as plain lines, so a script can drive them.
+- If typing stays invisible after Ctrl+C at a password prompt, run `stty echo`.
 
 ## The signer
 

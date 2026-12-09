@@ -1,0 +1,25 @@
+{% extends "base.html" %}
+{#- A used, expired or withdrawn download link (ruling W5). The public form only while a
+    Publik release exists; WhatsApp help always. No redirect: a pilot visitor's form has a
+    private address the server cannot rebuild. -#}
+
+{% block head %}
+<title>Tautan tidak berlaku | SistemTokoBangunan</title>
+<meta name="robots" content="noindex">
+{% endblock %}
+
+{% block content %}
+<article class="prose gone">
+  <h1>Tautan tidak berlaku</h1>
+  <p class="gone-message">{{ message }}</p>
+  <h2>Cara mendapat tautan baru</h2>
+  {% if publik %}
+  <p>Isi lagi formulir Coba Gratis. Tautan unduhan yang baru langsung muncul setelah formulir terkirim.</p>
+  <p><a class="button-link" href="/coba-gratis">Isi formulir Coba Gratis</a></p>
+  <p>Kalau Anda mendapat alamat khusus dari kami untuk toko pilot, buka lagi alamat itu.</p>
+  {% else %}
+  <p>Kalau Anda mendapat alamat khusus dari kami, buka lagi alamat itu dan isi formulirnya. Tautan unduhan yang baru langsung muncul setelah formulir terkirim.</p>
+  {% endif %}
+  <p class="contact"><a href="https://wa.me/{{ whatsapp_number }}">Butuh bantuan? Hubungi kami lewat WhatsApp</a></p>
+</article>
+{% endblock %}

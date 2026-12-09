@@ -40,7 +40,7 @@ pub struct WaitlistPost {
 
 impl WaitlistPost {
     /// True when the hidden honeypot field holds anything other than whitespace.
-    fn is_bot(&self) -> bool {
+    pub fn is_bot(&self) -> bool {
         self.website
             .as_deref()
             .is_some_and(|website| !website.trim().is_empty())
@@ -93,7 +93,7 @@ pub async fn submit(
         Err(errors) => return rerender(&state, typed_form(input, errors)),
     };
 
-    let now = match stored_time(OffsetDateTime::now_utc()) {
+    let now = match stored_time(state.clock.now_utc()) {
         Ok(now) => now,
         Err(error) => {
             tracing::error!(%error, "cannot format the current time");
@@ -124,17 +124,20 @@ pub async fn thanks() -> Response {
 
 /// The form as the visitor typed it, with its errors. Only a clean `source` is carried back
 /// into the hidden field, as on the first view.
-fn typed_form(mut values: WaitlistInput, errors: Vec<FieldError>) -> WaitlistForm {
+pub(super) fn typed_form(mut values: WaitlistInput, errors: Vec<FieldError>) -> WaitlistForm {
     values.source = values.source.as_deref().and_then(lead::clean_source);
     WaitlistForm { values, errors }
 }
 
 /// The home page with `form`, answered with 422.
 fn rerender(state: &AppState, form: WaitlistForm) -> Response {
+    // The visitor posted the waitlist form, so it is shown again even while *Coba Gratis* is
+    // open.
     let mut response = render(&HomeTemplate {
         base_url: state.config.base_url.clone(),
         whatsapp_number: state.config.whatsapp_number.clone(),
         contact_email: state.config.contact_email.clone(),
+        trial_open: false,
         form,
     });
     if response.status() == StatusCode::OK {
@@ -149,7 +152,7 @@ fn stored_time(at: OffsetDateTime) -> Result<String, time::error::Format> {
     at.truncate_to_second().format(&Rfc3339)
 }
 
-fn server_error() -> Response {
+pub(super) fn server_error() -> Response {
     (StatusCode::INTERNAL_SERVER_ERROR, Html(SERVER_ERROR_PAGE)).into_response()
 }
 

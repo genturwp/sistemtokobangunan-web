@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{#- The Coba Gratis form (RFC-0008 §4): on /coba-gratis while a release is Publik, and on the
+    private pilot address, which is not indexed. The system needs come before the form, so a
+    visitor on a phone or a Mac knows what the download is for before typing anything. -#}
+
+{% block head %}
+{% if pilot %}
+<title>Coba Gratis 14 Hari | SistemTokoBangunan</title>
+<meta name="robots" content="noindex">
+{% else %}
+{% call m::seo("Coba Gratis 14 Hari | SistemTokoBangunan", "Unduh SistemTokoBangunan dan coba gratis 14 hari di komputer Windows toko Anda. Kasir dan kasbon toko bangunan, tanpa internet.", base_url ~ "/coba-gratis") %}{% endcall %}
+{% endif %}
+{% endblock %}
+
+{% block content %}
+<section class="trial">
+  <h1>Coba gratis 14 hari</h1>
+  <p class="page-lead">Isi formulir singkat ini. Tombol unduhan langsung muncul setelah formulir terkirim.</p>
+  {% if pilot %}<p class="notice">Alamat ini khusus untuk toko pilot.</p>{% endif %}
+  <p class="needs-box"><b>Kebutuhan komputer:</b> Windows 10 (21H2+) atau Windows 11, 64-bit, RAM 4 GB. Lebih mudah kalau formulir ini diisi dari komputer toko yang akan memakai aplikasinya.</p>
+  {% if let Some(message) = alert %}<p class="form-alert" role="alert">{{ message }}</p>{% endif %}
+  <form method="post" action="{{ action }}" class="waitlist" novalidate>
+{% include "lead_form.html" %}
+    <button type="submit">Kirim dan unduh</button>
+  </form>
+  <p class="contact"><a href="https://wa.me/{{ whatsapp_number }}">Tanya lewat WhatsApp</a></p>
+</section>
+{% endblock %}

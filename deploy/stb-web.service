@@ -6,6 +6,7 @@
 #   /opt/stb-web/static/     static files, served from the relative path "static"
 #   /etc/stb-web/env         environment (from deploy/env.example), mode 0600
 #   /var/lib/stb-web/stb.db  the SQLite database (plus its -wal and -shm files)
+#   /var/lib/stb-web/releases/  the installers uploaded in the back office (STB_RELEASES_DIR)
 #   /var/backups/stb-web/    daily backups (deploy/stb-web-backup.cron)
 #   /run/stb-signer/stb-signer.sock  the licence signer's socket (deploy/stb-signer.service)
 
@@ -23,8 +24,8 @@ Group=stb
 # "serve" serves /static from the relative path "static", so the working directory matters.
 WorkingDirectory=/opt/stb-web
 # Holds STB_BIND=127.0.0.1:8080, STB_DATABASE_PATH=/var/lib/stb-web/stb.db, STB_BASE_URL,
-# STB_WHATSAPP_NUMBER, STB_CONTACT_EMAIL, STB_SIGNER_SOCKET, STB_LICENCE_PUBLIC_KEY and
-# optionally RUST_LOG. The backup cron job and the licence commands read the same file.
+# STB_WHATSAPP_NUMBER, STB_CONTACT_EMAIL, STB_SIGNER_SOCKET, STB_LICENCE_PUBLIC_KEY,
+# STB_RELEASES_DIR and optionally RUST_LOG. The backup cron job and the licence commands read the same file.
 EnvironmentFile=/etc/stb-web/env
 # Plain log lines for the journal (tracing-subscriber writes ANSI colours otherwise).
 Environment=NO_COLOR=1

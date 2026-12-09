@@ -1,4 +1,5 @@
-# Daily backup of the stb-web database (RFC-0001, ADR-0003). Install as
+# Daily backup of the stb-web database (RFC-0001, ADR-0003), and the daily lead cleanup below
+# (ADR-0126). Install as
 # /etc/cron.d/stb-web-backup (no ".cron" suffix: Debian's cron ignores file names with a dot),
 # owned by root, mode 0644; see deploy/README.md.
 #
@@ -22,3 +23,10 @@ PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 NO_COLOR=1
 
 0 19 * * * stb { set -a && . /etc/stb-web/env && set +a && /opt/stb-web/stb-web backup "/var/backups/stb-web/stb-$(TZ=Asia/Jakarta date +\%Y\%m\%d).db" && find /var/backups/stb-web -maxdepth 1 -type f -name 'stb-*.db' -mtime +13 -delete; } 2>&1 | logger -t stb-web-backup
+
+# Daily lead cleanup (RFC-0008 §5, ADR-0126 §5): at 02:30 WIB = 19:30 UTC (same clock assumption
+# as above), as user stb, delete leads not in status 'beli' whose last sign-up is 12 calendar
+# months old or more, with their download tokens. It prints only "deleted N leads" and writes one
+# admin_log row with the count; no lead data reaches the log. Output goes to syslog/journal under
+# the tag stb-web-lead-expire.
+30 19 * * * stb { set -a && . /etc/stb-web/env && set +a && /opt/stb-web/stb-web lead-expire; } 2>&1 | logger -t stb-web-lead-expire

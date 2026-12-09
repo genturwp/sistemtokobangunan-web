@@ -180,8 +180,8 @@ pub fn client_ip(headers: &HeaderMap, peer: Option<IpAddr>) -> Option<IpAddr> {
 }
 
 /// What a client is counted as: an IPv4 address (also when written IPv4-mapped), or the /64 of
-/// an IPv6 address.
-fn bucket(ip: IpAddr) -> IpAddr {
+/// an IPv6 address. Every per-address limit counts by it.
+pub fn bucket(ip: IpAddr) -> IpAddr {
     match ip {
         IpAddr::V4(_) => ip,
         IpAddr::V6(v6) => match v6.to_ipv4_mapped() {

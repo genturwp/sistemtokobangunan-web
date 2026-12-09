@@ -29,7 +29,7 @@ use stb_web::signer::{
     self, Clock, Signer, SignerError, SigningService, SocketSigner, SystemClock, TestSigner,
 };
 use stb_web::web::licence_api::{LicenceApi, SIGNS_PER_KEY};
-use stb_web::web::{AppState, router};
+use stb_web::web::{AppState, Limits, router};
 use time::macros::{date, datetime};
 use time::{Duration, OffsetDateTime};
 use tower::ServiceExt;
@@ -80,6 +80,7 @@ fn config() -> Config {
         contact_email: "kontak@example.test".to_string(),
         signer_socket: PathBuf::from("/nonexistent/stb-signer.sock"),
         licence_public_key: public_key(&SEED),
+        releases_dir: PathBuf::from("/nonexistent/stb-web-releases"),
     }
 }
 
@@ -89,7 +90,9 @@ fn app(db: &Db, clock: &Arc<TestClock>, signer: Arc<dyn Signer>) -> Router {
     router(AppState {
         config: Arc::new(config()),
         db: db.clone(),
-        licence: LicenceApi::new(signer, clock),
+        licence: LicenceApi::new(signer, clock.clone()),
+        clock,
+        limits: Arc::new(Limits::default()),
     })
 }
 

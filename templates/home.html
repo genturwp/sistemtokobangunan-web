@@ -29,41 +29,19 @@
   </ol>
 </section>
 
-<section class="signup" id="daftar">
+<section class="signup{% if trial_open %} signup-trial{% endif %}" id="daftar">
+{% if trial_open %}
+  <h2>Coba sendiri di komputer toko Anda, gratis 14 hari.</h2>
+  <p class="cta-lead">Isi formulir singkat, lalu unduh aplikasinya.</p>
+  <a class="button-link cta" href="/coba-gratis{% if let Some(source) = form.values.source %}?utm_source={{ source }}{% endif %}">Coba Gratis 14 Hari</a>
+  <p class="needs">Untuk komputer Windows 10 (21H2+) atau Windows 11, 64-bit, RAM 4 GB</p>
+{% else %}
   <h2>Segera hadir. Daftar untuk dikabari pertama.</h2>
   <form method="post" action="/waitlist" class="waitlist" novalidate>
-    <div class="field">
-      <label for="name">Nama</label>
-      <input type="text" id="name" name="name" value="{{ form.values.name }}" autocomplete="name"{% if let Some(_) = form.error_for("name") %} aria-invalid="true" aria-describedby="name-error"{% endif %}>
-      {% if let Some(message) = form.error_for("name") %}<p class="field-error" id="name-error">{{ message }}</p>{% endif %}
-    </div>
-    <div class="field">
-      <label for="whatsapp">Nomor WhatsApp</label>
-      <input type="tel" id="whatsapp" name="whatsapp" value="{{ form.values.whatsapp }}" autocomplete="tel" inputmode="tel"{% if let Some(_) = form.error_for("whatsapp") %} aria-invalid="true" aria-describedby="whatsapp-error"{% endif %}>
-      {% if let Some(message) = form.error_for("whatsapp") %}<p class="field-error" id="whatsapp-error">{{ message }}</p>{% endif %}
-    </div>
-    <div class="field">
-      <label for="store_name">Nama toko</label>
-      <input type="text" id="store_name" name="store_name" value="{{ form.values.store_name }}" autocomplete="organization"{% if let Some(_) = form.error_for("store_name") %} aria-invalid="true" aria-describedby="store_name-error"{% endif %}>
-      {% if let Some(message) = form.error_for("store_name") %}<p class="field-error" id="store_name-error">{{ message }}</p>{% endif %}
-    </div>
-    <div class="field">
-      <label for="email">Email (opsional)</label>
-      <input type="email" id="email" name="email" value="{% if let Some(email) = form.values.email %}{{ email }}{% endif %}" autocomplete="email"{% if let Some(_) = form.error_for("email") %} aria-invalid="true" aria-describedby="email-error"{% endif %}>
-      {% if let Some(message) = form.error_for("email") %}<p class="field-error" id="email-error">{{ message }}</p>{% endif %}
-    </div>
-    <div class="field consent">
-      <input type="checkbox" id="consent" name="consent" value="true"{% if form.values.consent %} checked{% endif %}{% if let Some(_) = form.error_for("consent") %} aria-invalid="true" aria-describedby="consent-error"{% endif %}>
-      <label for="consent">Saya bersedia dihubungi lewat WhatsApp tentang SistemTokoBangunan. <a href="/privasi">Kebijakan Privasi</a></label>
-      {% if let Some(message) = form.error_for("consent") %}<p class="field-error" id="consent-error">{{ message }}</p>{% endif %}
-    </div>
-    <input type="hidden" name="source" value="{% if let Some(source) = form.values.source %}{{ source }}{% endif %}">
-    <div class="hp" aria-hidden="true">
-      <label for="website">Kosongkan kolom ini</label>
-      <input type="text" id="website" name="website" value="" tabindex="-1" autocomplete="off">
-    </div>
+{% include "lead_form.html" %}
     <button type="submit">Daftar</button>
   </form>
+{% endif %}
   <p class="trust">Tanpa internet · Bayar sekali · Untuk komputer Windows</p>
   <p class="contact"><a href="https://wa.me/{{ whatsapp_number }}">Tanya lewat WhatsApp</a> atau email ke <a href="mailto:{{ contact_email }}">{{ contact_email }}</a></p>
 </section>

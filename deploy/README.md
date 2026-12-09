@@ -1,9 +1,10 @@
 # Deploying stb-web
 
 How to run sistemtokobangunan.com on one server: the `stb-web` binary under systemd, Caddy in
-front for HTTPS, a daily database backup by cron (RFC-0001, ADR-0003 in the wiki), and the
+front for HTTPS, a daily database backup by cron (RFC-0001, ADR-0003 in the wiki), the
 licence signer `stb-signer`, the only process that reads the licence private key (ADR-0004,
-ADR-0105).
+ADR-0105), and the back office at `/admin` with its installers folder (RFC-0008, ADR-0124 to
+ADR-0127).
 
 | File | Installed as |
 |---|---|
@@ -25,7 +26,8 @@ Do not deploy publicly until the owner has:
 1. **chosen the VPS** provider and region (wiki OQ-128);
 2. **confirmed the domain** `sistemtokobangunan.com`: registered, and who holds it (RFC-0001
    open question 10);
-3. **reviewed the privacy text** at `/privasi` (`templates/privacy.html`).
+3. **approved the policy texts** at `/privasi` and `/syarat` (`templates/privacy.html`,
+   `templates/terms.html`; ADR-0127 §5). They are not legal advice.
 
 ## Server prerequisites
 
@@ -98,6 +100,8 @@ sudo install -d -o root -g root -m 0755 /opt/stb-web /opt/stb-web/static /etc/st
 # directory, which only it can enter.
 sudo useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin stb-signer
 sudo install -d -o stb-signer -g root -m 0700 /etc/stb-signer
+# The installers the back office's Rilis uploads (STB_RELEASES_DIR, ADR-0125 §4).
+sudo install -d -o stb -g stb -m 0750 /var/lib/stb-web/releases
 ```
 
 `stb-signer` runs with group `stb` (its unit says `Group=stb`), so the socket it creates is
@@ -106,8 +110,12 @@ that; systemd sets the group. The unit makes `/run/stb-signer` (0750) and `/var/
 (0700) itself.
 
 `/var/lib/stb-web` must exist before the service starts: the unit lists it in
-`ReadWritePaths=`. The service itself cannot write `/var/backups/stb-web` (only the cron job,
-outside the sandbox, writes there), so a compromised web process cannot delete the backups.
+`ReadWritePaths=`, which also covers `/var/lib/stb-web/releases`. `stb-web serve` refuses to
+start unless the releases folder exists (it logs "STB_RELEASES_DIR is not an existing
+directory"), so it is made here, before the first start.
+
+The service itself cannot write `/var/backups/stb-web` (only the cron job, outside the sandbox,
+writes there), so a compromised web process cannot delete the backups.
 
 ## 3. Binary and static files
 
@@ -149,6 +157,9 @@ write that header itself.
 `STB_LICENCE_PUBLIC_KEY` is the **public** key `stb-signer keygen` printed (step 5a); never the
 seed. `stb-web` checks every signature the signer returns with it, and refuses to start when
 either is missing or the key is not 32 bytes of base32 (the placeholder is refused).
+
+`STB_RELEASES_DIR` is `/var/lib/stb-web/releases`, the folder made in step 2. It may be left
+out (that path is the default); `env.example` writes it so the file says where installers are.
 
 The file is owned by `stb` because the backup cron job and the licence commands run as `stb`
 and read it. It holds no password today; keep it 0600 anyway, since later plans add secrets
@@ -305,6 +316,16 @@ nosniff` and `Referrer-Policy: strict-origin-when-cross-origin`. It does **not**
 working on the final domain, HSTS can be added to the `header` block (for example
 `Strict-Transport-Security "max-age=31536000"`).
 
+**Do not turn on Caddy's access log for this site** (the Caddyfile has no `log` directive, and
+should keep none). Secrets travel in addresses: one-time download tokens (`/unduh/<token>` and
+`/coba-gratis/terima-kasih?unduh=<token>`) and pilot codes (`/coba-gratis/pilot/<code>`). An
+access log would keep them, readable by whoever reads the logs. If logs are ever needed, strip
+the path and query of those routes first.
+
+Caddy sets no limit on the size of a request body, so an installer upload reaches `stb-web`
+whole, and `stb-web` refuses one over 25 MiB with the form and 'File lebih dari 25 MB.' (step 8
+checks this).
+
 ## 7. Daily backup
 
 ```sh
@@ -328,6 +349,51 @@ files beside it; delete them with the file. To inspect a nightly backup, copy it
 first rather than opening it in place.
 
 The next morning, `journalctl -t stb-web-backup` shows the night's run.
+
+The same file runs **`lead-expire`** at 02:30 WIB (19:30 UTC) as `stb` (ADR-0126 §5): it deletes
+the leads not in status `beli` whose last sign-up is 12 calendar months old or more, with their
+download tokens, and writes **one `admin_log` row per run** (action `lead_expire`, the count only,
+even when the count is 0). It prints only `deleted N leads`, under the tag
+`stb-web-lead-expire`: `journalctl -t stb-web-lead-expire` shows each night's run. Check it once
+by hand:
+
+```sh
+sudo -u stb sh -c 'set -a && . /etc/stb-web/env && set +a && /opt/stb-web/stb-web lead-expire'
+                                                    # expect: deleted 0 leads (or a count)
+```
+
+**Installers are not in the database backup.** The backup holds the `release` rows (version,
+size, SHA-256, state); the `.exe` files in `/var/lib/stb-web/releases` are not copied by the
+cron job. Keep each installer's signed file elsewhere too (it is the build's output, on the
+laptop), so it can be uploaded again after losing the server.
+
+**The privacy page promises that deleted data leaves the backups** within 15 days (`/privasi`:
+'Data yang dihapus juga hilang dari cadangan harian kami paling lambat 15 hari kemudian.'). The
+cron job keeps it on the server; the owner keeps it elsewhere:
+
+- the off-site copy keeps no file longer than the server does: mirror the folder with deletes
+  (for example `rsync -a --delete`), not an archive that only grows;
+- delete `pre-update-*.db` (below) and any hand-made backup within 14 days;
+- delete the set-aside `stb.db.broken-<time>*` files of a restore (the file, its `-wal` and
+  `-shm`) within 14 days, once what they are kept for is done (*Leads and installers after a
+  restore*). They sit in `/var/lib/stb-web`, which the cron job never prunes.
+
+The cron job deletes old backups **only after a night's backup succeeds**, so that failing
+backups never empty the folder. On a full disk or a backup error, files older than 15 days stay
+until someone looks; the weekly check (*Routine checks*) looks for them. It uses the cron job's
+`-mtime +13` (14 days old or more), so it reports a file a day before the 15-day promise below
+is broken, not after:
+
+```sh
+find /var/backups/stb-web -maxdepth 1 -name 'stb-*.db' -mtime +13     # expect: no output
+```
+
+If it prints files, fix the backup first (the manual check above must work), then delete the
+files it printed (`sudo find /var/backups/stb-web -maxdepth 1 -name 'stb-*.db' -mtime +13 -delete`).
+
+`stb-web` also has SQLite overwrite a deleted row with zeros (`secure_delete`), so the bytes of
+a deleted lead are not carried into later backups in free pages. A delete by hand with
+`sqlite3` does not do this unless it starts with `PRAGMA secure_delete = ON;` (step 8 does).
 
 **Off-site copy: the owner's step.** The backups sit on the same VPS as the database, so they
 do not survive losing the server. The owner copies `/var/backups/stb-web/` off the server
@@ -357,12 +423,26 @@ ssh HOST 'sudo cat /var/lib/stb-signer/signatures.log' > signatures-$(date +%Y%m
    sudo rm /var/lib/stb-web/check.csv
    ```
 
-3. Delete the test row. There is no command for this yet; use `sqlite3` while the service runs
+3. Delete the test row: in the back office, *Prospek*, open it and press 'Hapus data' (see
+   *Back office* below). Before the back office exists, use `sqlite3` while the service runs
    (SQLite WAL allows it), with the test row's stored WhatsApp number (`+628…`):
 
    ```sh
-   sudo -u stb sqlite3 /var/lib/stb-web/stb.db "DELETE FROM lead WHERE kind = 'waitlist' AND whatsapp = '+628XXXXXXXXXX';"
+   sudo -u stb sqlite3 /var/lib/stb-web/stb.db "PRAGMA secure_delete = ON; DELETE FROM lead WHERE kind = 'waitlist' AND whatsapp = '+628XXXXXXXXXX';"
    ```
+
+4. The back office, once an account exists (*Back office* below). On the laptop, sign in at
+   `https://sistemtokobangunan.com/admin`, then on *Rilis*:
+   - upload a file **over 25 MB** and check the form answers 'File lebih dari 25 MB.' (not a
+     502 from Caddy) and that `/var/lib/stb-web/releases` holds no new file
+     (`sudo ls -la /var/lib/stb-web/releases`);
+   - upload a test installer (a signed `.exe` under 25 MB), press 'Jadikan Pilot', open the
+     pilot address it shows once on a phone, fill in the form, download, and check the file
+     arrives as `SistemTokoBangunan-Setup-<version>.exe`;
+   - open the same download link again: the page says 'Tautan unduhan ini sudah dipakai atau
+     sudah tidak berlaku.';
+   - 'Tarik' the release (the pilot address now answers 404), then 'Hapus' it; on *Prospek*,
+     'Hapus data' the test lead.
 
 ## Licence commands
 
@@ -421,6 +501,47 @@ there are kept in both; the example leaves them off. Keep them elsewhere, or acc
 
 Wrong arguments print the usage with exit 2; a refusal prints `error: …` with exit 1.
 
+## Back office
+
+The back office is `https://sistemtokobangunan.com/admin` (*Prospek*, *Rilis*, *Pesan WhatsApp*;
+ADR-0124). It has no sign-up page: accounts are made on the server with the `stb` shell function
+of *Licence commands* above. Sign-in asks for the username, the password and a code from the
+authenticator app.
+
+```sh
+stb admin-create <username>             # with the owner present: see below
+stb admin-reset-password <username>     # a forgotten password; ends the account's sessions
+stb admin-reset-totp <username>         # a lost phone: a new key; ends the account's sessions
+```
+
+- **`admin-create` runs with the owner present.** It asks for the password twice (at least 12
+  characters, not shown while typed), then prints the TOTP key as Base32 and as an
+  `otpauth://` link. The owner adds it to the authenticator app on their phone (as a
+  time-based key) and reads back one code; the account is saved only when that code is right.
+  The key is never shown again (the server keeps it in the database): clear the terminal
+  afterwards (`clear`), and do not paste it into chat or notes. `admin-reset-totp` works the same way.
+- The username (3 to 32 characters of `a-z`, `0-9`, `.`, `_`, `-`) lands in sudo's log and the
+  shell history; the password and the code do not, since they are typed at the prompts.
+- **Pick a username that is not easy to guess** (not `admin`, `owner`, `pemilik` or the
+  store's name): anyone who knows it can keep the account locked (*Sign-in limits* below).
+- **If typing becomes invisible** after pressing Ctrl+C at a hidden password prompt, run
+  `stty echo` (Ctrl+C stops the command before it can turn echo back on).
+- **Sign-in limits** (ADR-0124 §4): 5 failed sign-ins per client address, and 5 per username,
+  in a **rolling** 15-minute window: each failure counts for the 15 minutes after it, and the
+  lock lifts once fewer than 5 failures are that recent. Anyone who knows the admin username can
+  therefore lock it with 5 wrong tries, and keep it locked by trying again whenever a place
+  frees. `admin-reset-password` does **not** lift the lock (the counters live in the running
+  `stb-web`, not in the database). `sudo systemctl restart stb-web` starts the counters from
+  zero.
+- **At most two password checks run at once** (each takes about 19 MiB of the server's 1 GB).
+  A sign-in that arrives while both are busy gets the same 'Terlalu banyak percobaan. Coba lagi
+  nanti.' and counts as nothing; trying again a moment later works.
+- Each account command, each sign-in, each failed sign-in that was checked and each change in
+  the back office writes an `admin_log` row. A sign-in refused by the limits above is **not**
+  logged (nothing was checked). A failed sign-in logs the username tried only when it is a
+  valid username (else `(invalid)`), so a password typed into the wrong box is never kept. The
+  log never holds a lead's notes or contact details, a password or a code.
+
 ## Routine checks (weekly)
 
 The backup cron job's failures go only to the journal; nobody is notified. Once a week:
@@ -428,10 +549,17 @@ The backup cron job's failures go only to the journal; nobody is notified. Once 
 ```sh
 ls -lt /var/backups/stb-web | head                      # newest stb-YYYYMMDD.db is from last night
 journalctl -t stb-web-backup --since "-7 days"          # look for errors from the backup runs
+journalctl -t stb-web-lead-expire --since "-7 days"     # one "deleted N leads" a night
+find /var/backups/stb-web -maxdepth 1 -name 'stb-*.db' -mtime +13   # expect: no output (14 days old or more)
+ls -l /var/lib/stb-web | grep broken                    # expect: nothing older than 14 days
 ```
 
 If last night's file is missing or the journal shows errors, run the manual backup check in
-step 7 and fix the cause before the 14-day retention deletes the last good backups.
+step 7 and fix the cause before the 14-day retention deletes the last good backups. If the
+`find` line prints files, the pruning has stopped with the backups: once the backup works
+again, delete those files (`sudo find … -mtime +13 -delete`, step 7), because the privacy page
+promises deleted data leaves the backups within 15 days. Delete set-aside `stb.db.broken-*`
+files older than 14 days (step 7).
 
 ## Updating to a new version
 
@@ -514,6 +642,88 @@ This release adds the signer, two required variables and migration 2 (the `licen
 
    The same `licence-open` works on the server: `stb licence-open <file>`.
 
+### First deploy of the back office (this release)
+
+This release adds migration 3 (the back office's tables and the new `lead` columns), the
+installers folder that `serve` needs before it starts, the `/syarat` page, the new `/privasi`
+and a new cron line. Its first update follows this order:
+
+1. **The owner approves the texts** of `/privasi` and `/syarat` (*Before going live*, item 3).
+   The new `/privasi` must be live before any release is made *Pilot* or *Publik*: the trial
+   form's consent links to it, and the old text does not mention the trial.
+2. Build (step 1) and take the pre-update backup (the first line of *Updating to a new
+   version*); keep the old binary (`sudo cp /opt/stb-web/stb-web /opt/stb-web/stb-web.old`).
+3. **Make the installers folder before the restart**, or the new `stb-web` does not start:
+
+   ```sh
+   sudo install -d -o stb -g stb -m 0750 /var/lib/stb-web/releases
+   ```
+
+4. Add `STB_RELEASES_DIR=/var/lib/stb-web/releases` to `/etc/stb-web/env` (step 4).
+5. **Compact the database once**, with `stb-web` stopped, after the pre-update backup of step 2
+   and before the new binary starts. Leads deleted before this release left their bytes in the
+   file's free pages (`secure_delete` was off), and every later backup would copy them; `VACUUM`
+   rewrites the file without them:
+
+   ```sh
+   sudo systemctl stop stb-web
+   sudo -u stb sqlite3 /var/lib/stb-web/stb.db 'VACUUM;'
+   ```
+
+   The pre-update backup still holds those bytes: delete it within 14 days (*Updating to a new
+   version*).
+6. Install both binaries and the static files (the block of *Updating to a new version*:
+   `static/site.css` changed), install the new cron file (step 7), then
+   `sudo systemctl restart stb-signer stb-web` and check `/healthz`.
+7. Check the pages: `https://sistemtokobangunan.com/syarat` and `/privasi` show the approved
+   texts and the footer links; the home page still shows the waitlist form (no release is
+   *Publik* yet).
+8. **`stb admin-create <username>` with the owner present** (*Back office* above), then sign in
+   at `https://sistemtokobangunan.com/admin` from the owner's laptop.
+9. The live check of step 8, item 4: the upload over 25 MB first, then the pilot round trip.
+10. Run `lead-expire` once by hand (step 7) and check `journalctl -t stb-web-lead-expire` the
+    next morning.
+
+### Rolling back the back-office release
+
+The older `stb-web` refuses a database at schema version 3, so the old binary goes back
+together with the database copy taken before the update (step 2). Sign-ups, back-office
+changes and licence changes made since the update are lost, so roll back soon after the update.
+Not tried yet:
+
+1. **Stop `stb-web` and restore the pre-update copy**: run the block of *Restoring from a
+   backup* with `BACKUP=/var/backups/stb-web/pre-update-YYYYMMDDHHMM.db` (the file of step 2).
+   It stops the service and keeps the schema-3 file aside as `stb.db.broken-<time>`.
+2. If keys were created, activated, moved or blocked since the update, follow *Licence state,
+   before starting again* (`sqlite3` on the file, `stb-web` still stopped) before starting.
+3. **Put the previous binary back**, and stop the nightly `lead-expire` line, which the old
+   binary does not know:
+
+   ```sh
+   sudo mv /opt/stb-web/stb-web.old /opt/stb-web/stb-web
+   sudo sed -i '/^[0-9].*stb-web lead-expire/s/^/# /' /etc/cron.d/stb-web-backup
+   grep -n 'stb-web lead-expire' /etc/cron.d/stb-web-backup   # expect: the line starts with "# "
+   ```
+
+4. **Start and check**:
+
+   ```sh
+   sudo systemctl start stb-web
+   curl -s http://127.0.0.1:8080/healthz         # expect: ok
+   ```
+
+   The home page shows the waitlist form again. `STB_RELEASES_DIR`, the installers folder and
+   the new static files do no harm to the old binary; leave them. Leads deleted with 'Hapus
+   data' since the update come back and the old binary has no back office: delete them again
+   with `sqlite3` as *Leads and installers after a restore* says (with `PRAGMA secure_delete =
+   ON;`), then delete the set-aside file within 14 days.
+
+To go forward again, follow *First deploy of the back office* from step 2: migration 3 runs on
+the restored file (it is at schema 2), and the `VACUUM` of step 5 is needed again, since the
+restored file is the one from before it. Put the `lead-expire` cron line back
+(`sudo sed -i '/^# [0-9].*stb-web lead-expire/s/^# //' /etc/cron.d/stb-web-backup`), or install
+the cron file again (step 7).
+
 ### Rolling back the licence release
 
 It uses the two files kept in step 3 of the first deploy. The older `stb-web` refuses a
@@ -565,8 +775,9 @@ If the block stops part-way, the service stays stopped and the old files are whe
 last successful step left them (still `stb.db*`, or moved to `stb.db.broken-<time>*`); move
 them back or finish the steps by hand. The moved files keep SQLite's naming (`<name>`,
 `<name>-wal`), so `sqlite3` opens the old database with its WAL. **Keep the set-aside
-`stb.db.broken-<time>*` files**: sign-ups and licence changes made after the backup exist only
-there.
+`stb.db.broken-<time>*` files** until the steps below are done: sign-ups and licence changes
+made after the backup exist only there. They hold every lead present at the restore, so they
+are deleted within 14 days (end of *Leads and installers after a restore*).
 
 ### Licence state, before starting again
 
@@ -686,6 +897,58 @@ step 2 brought back. Then start the service:
 ```sh
 sudo systemctl start stb-web
 curl -s http://127.0.0.1:8080/healthz         # expect: ok
+```
+
+### Leads and installers after a restore
+
+Straight after the service starts again:
+
+- **Leads deleted since the backup come back**: those deleted with 'Hapus data' on request,
+  and those `lead-expire` removed (it removes these again the next night). The set-aside file's
+  `admin_log` has each requested one as a `prospek_hapus` row whose subject is
+  `lead #<id> (dibuat <created_at>)`. Lead ids are reused after a deletion, so a lead in the
+  restored file is the deleted one only when **both** its id and its `created_at` match; an id
+  above the restored file's highest `lead.id` was created after the backup and is not there
+  to delete (the join below skips it). `ASIDE` is the name the restore block printed; in a
+  new shell it is unset, so set it again first
+  (`ASIDE=/var/lib/stb-web/stb.db.broken-YYYYMMDDHHMMSS`). This lists the leads to delete
+  again:
+
+  ```sh
+  sudo -u stb sqlite3 /var/lib/stb-web/stb.db "
+    ATTACH '$ASIDE' AS aside;
+    SELECT l.id, l.created_at
+      FROM main.lead AS l
+      JOIN aside.admin_log AS g
+        ON g.action = 'prospek_hapus'
+       AND g.subject = 'lead #' || l.id || ' (dibuat ' || l.created_at || ')'
+     ORDER BY l.id;
+    DETACH aside;"
+  ```
+
+  Delete each again: open `https://sistemtokobangunan.com/admin/prospek/<id>` and press
+  'Hapus data' (without the back office, after a rollback:
+  `sudo -u stb sqlite3 /var/lib/stb-web/stb.db "PRAGMA secure_delete = ON; DELETE FROM lead WHERE id = <id> AND created_at = '<created_at>';"`).
+- **The installers folder is not restored** with the database. Compare the two:
+
+  ```sh
+  sudo -u stb sqlite3 /var/lib/stb-web/stb.db 'SELECT id, version, state, sha256 FROM release;'
+  sudo sha256sum /var/lib/stb-web/releases/release-*.exe
+  ```
+
+  Each row needs its `release-<id>.exe` with the same SHA-256. A row whose file is missing or
+  different cannot be downloaded correctly: 'Tarik' it if it is *Pilot* or *Publik*, 'Hapus' it
+  and upload the installer again. A file with no row is left over from an upload after the
+  backup: delete it.
+
+**Then delete the set-aside files**, within 14 days of the restore, once the licence merge
+(*Licence state, before starting again*) and the re-deletions above are confirmed. They hold
+every lead present at the restore, and the privacy page promises deleted data is gone within
+15 days. Set `ASIDE` again first if this is a new shell; the `test` stops the line when it is
+unset:
+
+```sh
+test -n "$ASIDE" && sudo rm -f "$ASIDE" "$ASIDE-wal" "$ASIDE-shm"
 ```
 
 A backup from before the licence release has no licence tables (and no counter); restore one

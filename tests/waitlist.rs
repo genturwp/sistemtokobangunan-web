@@ -8,7 +8,7 @@ use stb_web::config::Config;
 use stb_web::db::Db;
 use stb_web::signer::{SystemClock, TestSigner};
 use stb_web::web::licence_api::LicenceApi;
-use stb_web::web::{AppState, router};
+use stb_web::web::{AppState, Limits, router};
 use tower::ServiceExt;
 
 const THANKS: &str = "/waitlist/terima-kasih";
@@ -23,12 +23,15 @@ fn test_state(db: Db) -> AppState {
             contact_email: "kontak@example.test".to_string(),
             signer_socket: PathBuf::from("/nonexistent/stb-signer.sock"),
             licence_public_key: [1; 32],
+            releases_dir: PathBuf::from("/nonexistent/stb-web-releases"),
         }),
         db,
         licence: LicenceApi::new(
             Arc::new(TestSigner { seed: [7; 32] }),
             Arc::new(SystemClock),
         ),
+        clock: Arc::new(SystemClock),
+        limits: Arc::new(Limits::default()),
     }
 }
 

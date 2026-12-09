@@ -475,7 +475,7 @@ fn migration_2_applies_and_refuses_a_bad_edition() {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .unwrap();
-    assert_eq!((version, leads, tables), (2, 1, 2));
+    assert_eq!((version, leads, tables), (3, 1, 2));
 
     let insert_key = |edition: &str| {
         conn.execute(

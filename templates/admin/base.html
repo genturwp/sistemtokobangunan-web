@@ -1,0 +1,33 @@
+{#- The back office's layout (RFC-0008 §2). Every admin page extends it and has a `csrf` field:
+    every form posts it back as <input type="hidden" name="csrf" value="{{ csrf }}">.
+    A page marks its section in the menu by filling its `current_*` block with
+    aria-current="page". Never `|safe` on stored data. -#}
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>{% block title %}Admin{% endblock %} | SistemTokoBangunan</title>
+<link rel="stylesheet" href="/static/site.css">
+</head>
+<body class="admin">
+{% block header %}
+<header class="admin-header">
+  <a class="logo" href="/admin/prospek">SistemTokoBangunan <span class="admin-tag">Admin</span></a>
+  <nav class="admin-nav" aria-label="Menu admin">
+    <a href="/admin/prospek" {% block current_prospek %}{% endblock %}>Prospek</a>
+    <a href="/admin/rilis" {% block current_rilis %}{% endblock %}>Rilis</a>
+    <a href="/admin/prospek/pesan" {% block current_pesan %}{% endblock %}>Pesan WhatsApp</a>
+  </nav>
+  <form method="post" action="/admin/keluar" class="signout">
+    <input type="hidden" name="csrf" value="{{ csrf }}">
+    <button type="submit">Keluar</button>
+  </form>
+</header>
+{% endblock %}
+<main class="admin-page">
+{% block content %}{% endblock %}
+</main>
+</body>
+</html>

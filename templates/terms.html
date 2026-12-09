@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% import "macros.html" as m %}
+{#- Syarat & Ketentuan for the free trial download only (RFC-0008 §6, ADR-0127). The offerer is
+    SistemTokoBangunan with the site's contacts; no personal name or address. The owner approves
+    the wording before deploy (ADR-0127 §5). -#}
+
+{% block head %}
+{% call m::seo("Syarat & Ketentuan | SistemTokoBangunan", "Syarat memakai versi percobaan SistemTokoBangunan: masa coba 14 hari, data toko Anda, dan cara menghubungi kami.", base_url ~ "/syarat") %}{% endcall %}
+{% endblock %}
+
+{% block content %}
+<article class="prose">
+  <h1>Syarat &amp; Ketentuan</h1>
+
+  <h2>Tentang kami</h2>
+  <p>Situs ini dan aplikasi SistemTokoBangunan dikelola oleh SistemTokoBangunan. Hubungi kami lewat WhatsApp <a href="https://wa.me/{{ whatsapp_number }}">+{{ whatsapp_number }}</a> atau email <a href="mailto:{{ contact_email }}">{{ contact_email }}</a>.</p>
+
+  <h2>Versi percobaan</h2>
+  <p>Versi percobaan dapat diunduh gratis dan dipakai 14 hari. Setelah itu aplikasi hanya bisa dibuka untuk melihat data sampai lisensi diaktifkan. Data yang sudah dicatat tetap tersimpan di komputer Anda.</p>
+
+  <h2>Data toko Anda</h2>
+  <p>Data toko Anda disimpan di komputer Anda sendiri, tidak di server kami.</p>
+
+  <h2>Tanpa jaminan</h2>
+  <p>Versi percobaan diberikan apa adanya. Sejauh diizinkan hukum, kami tidak bertanggung jawab atas kerugian karena pemakaiannya. Buat cadangan data Anda secara berkala.</p>
+
+  <h2>Pembelian lisensi</h2>
+  <p>Pembelian lisensi dan pengembalian dana diatur tersendiri saat pembelian dibuka.</p>
+
+  <h2>Perubahan</h2>
+  <p>Syarat ini dapat berubah. Versi yang berlaku selalu ada di halaman ini.</p>
+</article>
+{% endblock %}

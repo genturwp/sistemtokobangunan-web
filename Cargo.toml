@@ -22,15 +22,22 @@ name = "stb-signer"
 path = "src/bin/stb-signer.rs"
 
 [dependencies]
+# Back-office passwords: Argon2id with the crate's defaults, the app's version (ADR-0123, ADR-0124).
+argon2 = "0.6.0"
 askama = "0.16.1"
-axum = "0.8.9"
+# `multipart`: the installer upload of *Rilis*, streamed to disk (ADR-0123, ADR-0125 §4).
+axum = { version = "0.8.9", features = ["multipart"] }
 # Licence keys from the operating system's random source (ADR-0105 §8).
 getrandom = "0.4.3"
+# HMAC-SHA-1 for the back office's TOTP codes (RFC 6238; ADR-0123), on the digest 0.11 line.
+hmac = "0.13"
 rusqlite = { version = "0.41.1", features = ["bundled", "backup"] }
 serde = { version = "1.0.229", features = ["derive"] }
 # The signer's one-line JSON protocol (plan 27 ruling Z14; already in the build through the
 # licence crate and axum).
 serde_json = "1.0.154"
+# TOTP's hash (RFC 6238; ADR-0123), on the digest 0.11 line.
+sha1 = "0.11"
 # SHA-256 of each signed payload in the signer's log (ruling Z14; already in the build through
 # the licence crate).
 sha2 = "0.11.1"
@@ -38,7 +45,10 @@ sha2 = "0.11.1"
 stb-licence = { path = "../app/crates/licence" }
 thiserror = "2.0.21"
 time = { version = "0.3.55", features = ["formatting", "parsing", "macros"] }
-tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "signal"] }
+# `fs` and `io-util`: the installer upload is written to disk as it arrives (ADR-0123).
+# `sync`: the semaphore that caps concurrent sign-in password checks (already in the build
+# through hyper and tokio-util).
+tokio = { version = "1.54.1", features = ["macros", "rt-multi-thread", "net", "signal", "fs", "io-util", "sync"] }
 tower-http = { version = "0.7.1", features = ["fs"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
@@ -48,3 +58,11 @@ http-body-util = "0.1.5"
 # Temporary databases and sockets in tests (plan 27 ruling Z14).
 tempfile = "3.27.0"
 tower = { version = "0.5.3", features = ["util"] }
+
+# Tests hash and verify back-office passwords (Argon2id, 19 MiB, 2 passes); unoptimised, those
+# crates dominate the suite's run time. Optimise them in dev builds only, as the app does.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
