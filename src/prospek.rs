@@ -447,21 +447,45 @@ pub fn find(conn: &Connection, lead_id: i64, now: OffsetDateTime) -> rusqlite::R
     .optional()
 }
 
+/// The admin log's subject for lead `lead_id` created at `created_at` (as stored, RFC 3339
+/// UTC): `lead #<id> (dibuat <created_at>)`. Lead ids are reused after a deletion, so the id
+/// alone could name two leads; the creation time is not personal data.
+pub fn log_subject(lead_id: i64, created_at: &str) -> String {
+    format!("lead #{lead_id} (dibuat {created_at})")
+}
+
+/// What [`update`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Updated {
+    /// The status before.
+    pub old_status: String,
+    pub notes_changed: bool,
+    /// The lead's `created_at`, for [`log_subject`].
+    pub created_at: String,
+}
+
 /// Sets the status and notes of lead `lead_id` (and `updated_at`, when either changes). Returns
-/// the old status and whether the notes changed, or `None` when there is no such lead.
-/// `status` must be one of [`STATUSES`] (the table's `CHECK` refuses anything else).
+/// the old status, whether the notes changed and the lead's `created_at`, or `None` when there
+/// is no such lead. `status` must be one of [`STATUSES`] (the table's `CHECK` refuses anything
+/// else).
 pub fn update(
     conn: &Connection,
     lead_id: i64,
     status: &str,
     notes: &str,
     now: OffsetDateTime,
-) -> rusqlite::Result<Option<(String, bool)>> {
-    let Some((old_status, old_notes)) = conn
+) -> rusqlite::Result<Option<Updated>> {
+    let Some((old_status, old_notes, created_at)) = conn
         .query_row(
-            "SELECT status, notes FROM lead WHERE id = ?1",
+            "SELECT status, notes, created_at FROM lead WHERE id = ?1",
             [lead_id],
-            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            },
         )
         .optional()?
     else {
@@ -474,13 +498,22 @@ pub fn update(
             params![lead_id, status, notes, stored_time(now)?],
         )?;
     }
-    Ok(Some((old_status, notes_changed)))
+    Ok(Some(Updated {
+        old_status,
+        notes_changed,
+        created_at,
+    }))
 }
 
-/// Deletes lead `lead_id`; its download tokens go with it (`ON DELETE CASCADE`). `false` when
-/// there was no such lead.
-pub fn delete(conn: &Connection, lead_id: i64) -> rusqlite::Result<bool> {
-    Ok(conn.execute("DELETE FROM lead WHERE id = ?1", [lead_id])? == 1)
+/// Deletes lead `lead_id`; its download tokens go with it (`ON DELETE CASCADE`). Returns the
+/// deleted lead's `created_at` (for [`log_subject`]), or `None` when there was no such lead.
+pub fn delete(conn: &Connection, lead_id: i64) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "DELETE FROM lead WHERE id = ?1 RETURNING created_at",
+        [lead_id],
+        |row| row.get(0),
+    )
+    .optional()
 }
 
 /// Deletes every lead not in `beli` whose last sign-up (or first, for a row from before
@@ -817,13 +850,22 @@ mod tests {
             Some("2026-12-01T00:00:00Z"),
         );
         let now = datetime!(2026-12-09 03:00:00 UTC);
+        let created_at = "2026-12-01T00:00:00Z".to_owned();
         assert_eq!(
             update(&conn, id, "dihubungi", "", now).unwrap(),
-            Some(("baru".into(), false))
+            Some(Updated {
+                old_status: "baru".into(),
+                notes_changed: false,
+                created_at: created_at.clone(),
+            })
         );
         assert_eq!(
             update(&conn, id, "dihubungi", "Minta demo", now).unwrap(),
-            Some(("dihubungi".into(), true))
+            Some(Updated {
+                old_status: "dihubungi".into(),
+                notes_changed: true,
+                created_at: created_at.clone(),
+            })
         );
         let (status, notes, updated): (String, String, Option<String>) = conn
             .query_row(
@@ -837,8 +879,12 @@ mod tests {
             ("dihubungi", "Minta demo", Some("2026-12-09T03:00:00Z"))
         );
         assert_eq!(update(&conn, id + 1, "baru", "", now).unwrap(), None);
-        assert!(delete(&conn, id).unwrap());
-        assert!(!delete(&conn, id).unwrap());
+        assert_eq!(delete(&conn, id).unwrap(), Some(created_at));
+        assert_eq!(delete(&conn, id).unwrap(), None);
+        assert_eq!(
+            log_subject(7, "2026-12-01T00:00:00Z"),
+            "lead #7 (dibuat 2026-12-01T00:00:00Z)"
+        );
     }
 
     #[test]

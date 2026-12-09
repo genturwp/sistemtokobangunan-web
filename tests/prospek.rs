@@ -127,6 +127,15 @@ fn shows(body: &str, name: &str) -> bool {
     body.contains(&format!(">{name}<"))
 }
 
+/// Lead `id`'s stored `created_at` (RFC 3339 UTC).
+fn created_at(db: &Db, id: i64) -> String {
+    db.lock_blocking()
+        .query_row("SELECT created_at FROM lead WHERE id = ?1", [id], |row| {
+            row.get(0)
+        })
+        .unwrap()
+}
+
 #[tokio::test]
 async fn list_filters_and_sorts() {
     let f = fixture().await;
@@ -393,7 +402,11 @@ async fn edit_logs_status_but_not_notes() {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .unwrap();
-    assert_eq!(subject, format!("lead #{id}"));
+    // Lead ids are reused after a deletion: the subject names the lead's creation time too.
+    assert_eq!(
+        subject,
+        format!("lead #{id} (dibuat {})", created_at(&f.db, id))
+    );
     assert_eq!(before, r#"{"status":"baru"}"#);
     assert_eq!(after, r#"{"notes_changed":true,"status":"dihubungi"}"#);
 
@@ -586,6 +599,7 @@ async fn hapus_removes_lead_tokens_and_keeps_no_personal_log() {
     .await;
     assert_eq!(unconfirmed.status, StatusCode::UNPROCESSABLE_ENTITY);
     assert_eq!(count(&f.db, "SELECT count(*) FROM lead"), 1);
+    let created = created_at(&f.db, id);
 
     let deleted = send(
         &f.app,
@@ -612,7 +626,7 @@ async fn hapus_removes_lead_tokens_and_keeps_no_personal_log() {
                 |row| row.get(0),
             )
             .unwrap();
-    assert_eq!(subject, format!("lead #{id}"));
+    assert_eq!(subject, format!("lead #{id} (dibuat {created})"));
     let log = admin_log_text(&f.db);
     for secret in [
         "Rina",

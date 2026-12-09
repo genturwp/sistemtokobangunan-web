@@ -3,7 +3,7 @@
 //! and the message templates at `/admin/prospek/pesan`.
 //!
 //! The admin log gets `prospek_ubah` (the status before and after and `notes_changed`),
-//! `prospek_hapus` (`lead #<id>` only) and `pesan_ubah` (the stage and the text before and
+//! `prospek_hapus` (`lead #<id> (dibuat <created_at>)` only) and `pesan_ubah` (the stage and the text before and
 //! after); never a lead's name, number, email or notes (ruling W9). Server log lines carry ids
 //! only.
 
@@ -421,19 +421,18 @@ pub async fn save(
         .db
         .call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let Some((before, notes_changed)) = prospek::update(&tx, id, status, &notes, now)?
-            else {
+            let Some(updated) = prospek::update(&tx, id, status, &notes, now)? else {
                 return Ok(false);
             };
-            if before != status || notes_changed {
+            if updated.old_status != status || updated.notes_changed {
                 log::write(
                     &tx,
                     &stored_time(now)?,
                     Some(user_id),
                     "prospek_ubah",
-                    &format!("lead #{id}"),
-                    Some(&json!({ "status": before })),
-                    Some(&json!({ "notes_changed": notes_changed, "status": status })),
+                    &prospek::log_subject(id, &updated.created_at),
+                    Some(&json!({ "status": updated.old_status })),
+                    Some(&json!({ "notes_changed": updated.notes_changed, "status": status })),
                 )?;
             }
             tx.commit()?;
@@ -463,7 +462,7 @@ pub struct HapusForm {
 }
 
 /// `POST /admin/prospek/{id}/hapus`: deletes the lead and its download tokens, on request
-/// (ADR-0126 §5). The log keeps only `lead #<id>`.
+/// (ADR-0126 §5). The log keeps only `lead #<id> (dibuat <created_at>)`.
 pub async fn hapus(
     State(state): State<AppState>,
     AdminSession(session): AdminSession,
@@ -493,15 +492,15 @@ pub async fn hapus(
         .db
         .call(move |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            if !prospek::delete(&tx, id)? {
+            let Some(created_at) = prospek::delete(&tx, id)? else {
                 return Ok(false);
-            }
+            };
             log::write(
                 &tx,
                 &stored_time(now)?,
                 Some(user_id),
                 "prospek_hapus",
-                &format!("lead #{id}"),
+                &prospek::log_subject(id, &created_at),
                 None,
                 None,
             )?;
